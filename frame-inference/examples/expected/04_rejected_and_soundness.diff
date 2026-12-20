@@ -1,0 +1,46 @@
+--- examples/04_rejected_and_soundness.rs
++++ examples/04_rejected_and_soundness.rs.annotated
+@@ -100,7 +100,10 @@
+     unimplemented!()
+ }
+ 
+-fn caller_ignores_tricky(a: &mut Stats, b: &mut Stats, other: &mut Stats, flag: bool) {
++fn caller_ignores_tricky(a: &mut Stats, b: &mut Stats, other: &mut Stats, flag: bool)
++    ensures
++        final(other).limit == old(other).limit,
++{
+     tricky_callee((a, b), flag);
+     other.count = 1;
+ }
+@@ -114,7 +117,10 @@
+     unimplemented!()
+ }
+ 
+-fn caller_uses_parent_fact(c: &mut Ctx) {
++fn caller_uses_parent_fact(c: &mut Ctx)
++    ensures
++        final(c).stats == old(c).stats,
++{
+     parent_fact_callee(c);
+ }
+ 
+@@ -124,11 +130,17 @@
+     a.count = 1;
+ }
+ 
+-fn caller_of_uneditable(c: &mut Ctx) {
++fn caller_of_uneditable(c: &mut Ctx)
++    ensures
++        final(c).dirty == old(c).dirty,
++{
+     uneditable_destructured((&mut c.stats, false));
+ }
+ 
+-fn client_ok(c: &mut Ctx) {
++fn client_ok(c: &mut Ctx)
++    ensures
++        final(c).stats == old(c).stats,
++{
+     let lim = c.stats.limit;
+     caller_uses_parent_fact(c);
+     assert(c.stats.limit == lim);

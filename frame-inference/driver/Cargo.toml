@@ -1,0 +1,15 @@
+[package]
+name = "frame-annotate"
+version = "0.1.0"
+edition = "2021"
+description = "Iterative Verus frame postcondition annotator and stock-verifier driver"
+license = "MIT"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+proc-macro2 = { version = "1.0.101", features = ["span-locations"] }
+quote = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.27"
+verus_syn = { path = "../../dependencies/syn", features = ["full", "parsing", "printing", "visit", "extra-traits"] }

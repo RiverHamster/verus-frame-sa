@@ -1,0 +1,54 @@
+--- examples/05_loops_and_invariants.rs
++++ examples/05_loops_and_invariants.rs.annotated
+@@ -24,11 +24,21 @@
+     dirty: bool,
+ }
+ 
+-fn bump_left_count(c: &mut Ctx) {
++fn bump_left_count(c: &mut Ctx)
++    ensures
++        final(c).dirty == old(c).dirty,
++        final(c).left.limit == old(c).left.limit,
++        final(c).right == old(c).right,
++{
+     c.left.count = 1;
+ }
+ 
+-fn loop_direct_field(c: &mut Ctx, n: u32) {
++fn loop_direct_field(c: &mut Ctx, n: u32)
++    ensures
++        final(c).dirty == old(c).dirty,
++        final(c).left.limit == old(c).left.limit,
++        final(c).right == old(c).right,
++{
+     let mut i: u32 = 0;
+     while i < n
+         decreases n - i,
+@@ -38,7 +48,12 @@
+     }
+ }
+ 
+-fn loop_call_with_invariant(c: &mut Ctx, n: u32) {
++fn loop_call_with_invariant(c: &mut Ctx, n: u32)
++    ensures
++        final(c).dirty == old(c).dirty,
++        final(c).left.limit == old(c).left.limit,
++        final(c).right == old(c).right,
++{
+     let mut i: u32 = 0;
+     while i < n
+         invariant
+@@ -52,7 +67,12 @@
+     }
+ }
+ 
+-fn client(c: &mut Ctx, n: u32) {
++fn client(c: &mut Ctx, n: u32)
++    ensures
++        final(c).dirty == old(c).dirty,
++        final(c).left.limit == old(c).left.limit,
++        final(c).right == old(c).right,
++{
+     let lim = c.left.limit;
+     loop_direct_field(c, n);
+     loop_call_with_invariant(c, n);

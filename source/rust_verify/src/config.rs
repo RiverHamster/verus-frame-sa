@@ -233,6 +233,7 @@ pub struct ArgsX {
     pub check_api_safety: bool,
     pub no_bv_simplify: bool,
     pub observer: Option<String>,
+    pub infer_frames: Option<String>,
 }
 
 impl ArgsX {
@@ -284,6 +285,7 @@ impl ArgsX {
             check_api_safety: Default::default(),
             no_bv_simplify: Default::default(),
             observer: None,
+            infer_frames: None,
         }
     }
 }
@@ -486,6 +488,10 @@ pub struct VerusCli {
     /// Rerun verus and package source files of the current crate to the current directory, alongside with output and version information. The file will be named YYYY-MM-DD-HH-MM-SS.zip. If you are reporting an error, please keep the original arguments in addition to this flag
     #[arg(long)]
     pub record: bool,
+
+    /// Run read-only frame postcondition inference on checked VIR and write JSON report to FILE
+    #[arg(long, value_name = "FILE")]
+    pub infer_frames: Option<String>,
 
     /// Extended/experimental options
     #[arg(short = 'V', value_name = "OPTION[=VALUE]")]
@@ -899,6 +905,7 @@ pub fn parse_args_with_imports(
                 EXTENDED_OBSERVER, EXTENDED_OBSERVER
             )),
         },
+        infer_frames: cli.infer_frames.clone(),
     };
 
     if args.no_cheating {

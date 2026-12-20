@@ -1,0 +1,53 @@
+--- examples/01_interprocedural_pipeline.rs
++++ examples/01_interprocedural_pipeline.rs.annotated
+@@ -25,25 +25,45 @@
+     pair: (&'a mut Stats, bool),
+ }
+ 
+-fn tick(h: Handle<'_>) {
++fn tick(h: Handle<'_>)
++    ensures
++        final(h.pair.0).limit == old(h.pair.0).limit,
++{
+     h.pair.0.count = 1;
+ }
+ 
+-fn relay(c: &mut Ctx) {
++fn relay(c: &mut Ctx)
++    ensures
++        final(c).dirty == old(c).dirty,
++        final(c).stats.limit == old(c).stats.limit,
++{
+     tick(Handle { pair: (&mut c.stats, false) });
+ }
+ 
+-fn outer(c: &mut Ctx) {
++fn outer(c: &mut Ctx)
++    ensures
++        final(c).dirty == old(c).dirty,
++        final(c).stats.limit == old(c).stats.limit,
++{
+     relay(c);
+ }
+ 
+-fn client(c: &mut Ctx) {
++fn client(c: &mut Ctx)
++    ensures
++        final(c).dirty == old(c).dirty,
++        final(c).stats.limit == old(c).stats.limit,
++{
+     let n = c.stats.limit;
+     outer(c);
+     assert(c.stats.limit == n);
+ }
+ 
+-fn pattern(c: &mut Ctx, other: &mut Stats, b: bool) {
++fn pattern(c: &mut Ctx, other: &mut Stats, b: bool)
++    ensures
++        final(c).dirty == old(c).dirty,
++        final(c).stats.limit == old(c).stats.limit,
++        final(other).count == old(other).count,
++{
+     let bundle = {
+         let h = Handle { pair: (&mut c.stats, b) };
+         (h, other)

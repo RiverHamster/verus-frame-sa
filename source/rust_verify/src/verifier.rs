@@ -368,6 +368,7 @@ pub struct Verifier {
     expand_flag: bool,
 
     error_format: Option<ErrorOutputType>,
+    pending_frame_report: Option<crate::frame_report::JsonFrameReport>,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -562,6 +563,7 @@ impl Verifier {
 
             expand_flag: false,
             error_format: None,
+            pending_frame_report: None,
         }
     }
 
@@ -613,6 +615,7 @@ impl Verifier {
 
             expand_flag: self.expand_flag,
             error_format: self.error_format,
+            pending_frame_report: None,
         }
     }
 
@@ -2832,6 +2835,21 @@ impl Verifier {
         // Export crate if requested.
         let local_crate = query.get_exportable_crate().map_err(map_query_err)?;
 
+        if self.args.infer_frames.is_some() {
+            let datatypes = query.get_datatypes_map().map_err(map_query_err)?;
+            let other_crates = query.get_other_vir_crates().map_err(map_query_err)?;
+            let name_def_id_map = ctxt.name_def_id_map.borrow();
+            let report = crate::frame_report::run_frame_inference(
+                tcx,
+                spans,
+                &local_crate,
+                &datatypes,
+                &other_crates,
+                &name_def_id_map,
+            );
+            self.pending_frame_report = Some(report);
+        }
+
         let time2 = Instant::now();
 
         let crate_metadata = crate::import_export::CrateMetadata {
@@ -3410,6 +3428,16 @@ impl VerifierCallbacksEraseMacro {
     fn finish_verus(&mut self, compiler: &Compiler) {
         let spans = self.spans.clone().unwrap();
         let reporter = Reporter::new(&spans, compiler);
+        if let (Some(out_path), Some(report)) = (
+            self.verifier.args.infer_frames.as_deref(),
+            self.verifier.pending_frame_report.take(),
+        ) {
+            if let Err(err) = crate::frame_report::write_frame_report(out_path, &report) {
+                reporter.report_as(&err.to_any(), MessageLevel::Error);
+                self.verifier.encountered_vir_error = true;
+                return;
+            }
+        }
         match self.verifier.verify_crate(compiler, &spans) {
             Ok(()) => {}
             Err(err) => {

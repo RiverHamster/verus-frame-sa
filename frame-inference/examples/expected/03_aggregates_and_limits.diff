@@ -1,0 +1,105 @@
+--- examples/03_aggregates_and_limits.rs
++++ examples/03_aggregates_and_limits.rs.annotated
+@@ -56,36 +56,58 @@
+     limit: u32,
+ }
+ 
+-fn nested_tuple_write(t: &mut ((u32, u32), u32)) {
++fn nested_tuple_write(t: &mut ((u32, u32), u32))
++    ensures
++        final(t).0.1 == old(t).0.1,
++        final(t).1 == old(t).1,
++{
+     t.0.0 = 1;
+ }
+ 
+-fn box_field_write(c: &mut BoxCtx) {
++fn box_field_write(c: &mut BoxCtx)
++    ensures
++        final(c).boxed.limit == old(c).boxed.limit,
++        final(c).flag == old(c).flag,
++{
+     c.boxed.count = 1;
+ }
+ 
+ fn array_element_write(c: &mut ArrCtx, i: usize)
+     requires
+         i < 4,
++    ensures
++        final(c).limit == old(c).limit,
+ {
+     c.arr[i] = 7;
+ }
+ 
+-fn vec_push_preserves_sibling(c: &mut VecCtx) {
++fn vec_push_preserves_sibling(c: &mut VecCtx)
++    ensures
++        final(c).limit == old(c).limit,
++{
+     c.items.push(1);
+ }
+ 
+-fn recursive_update_val(n: &mut Node) {
++fn recursive_update_val(n: &mut Node)
++    ensures
++        final(n).next == old(n).next,
++{
+     n.val = 5;
+ }
+ 
+-fn recursive_update_next(n: &mut Node) {
++fn recursive_update_next(n: &mut Node)
++    ensures
++        final(n).val == old(n).val,
++{
+     if let Some(child) = &mut n.next {
+         child.val = 5;
+     }
+ }
+ 
+-fn enum_match_preserves_sibling(c: &mut EnumCtx) {
++fn enum_match_preserves_sibling(c: &mut EnumCtx)
++    ensures
++        final(c).limit == old(c).limit,
++{
+     match &mut c.tag {
+         ModeTag::Count(x) => {
+             *x = 10;
+@@ -94,11 +116,18 @@
+     }
+ }
+ 
+-fn cell_omitted_sibling_preserved(c: &mut CellCtx) {
++fn cell_omitted_sibling_preserved(c: &mut CellCtx)
++    ensures
++        final(c).limit == old(c).limit,
++{
+     c.count = 1;
+ }
+ 
+-fn loop_direct_field_write(c: &mut BoxCtx, n: u32) {
++fn loop_direct_field_write(c: &mut BoxCtx, n: u32)
++    ensures
++        final(c).boxed.limit == old(c).boxed.limit,
++        final(c).flag == old(c).flag,
++{
+     let mut i: u32 = 0;
+     while i < n
+         decreases n - i,
+@@ -108,7 +137,15 @@
+     }
+ }
+ 
+-fn caller_checks(t: &mut ((u32, u32), u32), a: &mut ArrCtx, n: &mut Node, b: &mut BoxCtx) {
++fn caller_checks(t: &mut ((u32, u32), u32), a: &mut ArrCtx, n: &mut Node, b: &mut BoxCtx)
++    ensures
++        final(t).0.1 == old(t).0.1,
++        final(t).1 == old(t).1,
++        final(a).limit == old(a).limit,
++        final(n).val == old(n).val,
++        final(b).boxed.limit == old(b).boxed.limit,
++        final(b).flag == old(b).flag,
++{
+     let t01 = t.0.1;
+     let t1 = t.1;
+     nested_tuple_write(t);

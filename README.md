@@ -1,3 +1,7 @@
+> **Course Project — Verus Frame Postcondition Inference (`sa-lab` branch):**
+> This fork adds read-only VIR frame postcondition inference (`--infer-frames`) and an iterative `verus_syn` source-rewriting driver (`frame-annotate`) independently checked by stock Verus.
+> See [**`frame-inference/README.md`**](frame-inference/README.md) for quick start, examples, test commands, and [**`frame-inference/report/design-and-evaluation.md`**](frame-inference/report/design-and-evaluation.md) for design and evaluation results.
+
 [![Quick Start](https://img.shields.io/badge/tutorial-quick%20start-informational)](https://verus-lang.github.io/verus/guide/getting_started.html) [![Verus docs](https://img.shields.io/badge/docs-verus-informational)](https://verus-lang.github.io/verus/guide/) [![Library Documentation](https://img.shields.io/badge/docs-vstd-informational)](https://verus-lang.github.io/verus/verusdoc/vstd/) [![project chat](https://img.shields.io/badge/zulip-join_chat-brightgreen.svg)](https://verus-lang.zulipchat.com)
 
 # <a href="https://verus-lang.github.io/verus/verus/logo.html"><img height="60px" src="https://verus-lang.github.io/verus/verus/assets/verus-color.svg" alt="Verus" /></a> <a href="https://github.com/verus-lang/verus"><picture><source media="(prefers-color-scheme: dark)" height="60px" height="60px" srcset="https://verus-lang.github.io/verus/verus/assets/verus-text-dark.svg" /><img height="60px" height="60px" src="https://verus-lang.github.io/verus/verus/assets/verus-text-light.svg" alt="Verus" /></picture></a>

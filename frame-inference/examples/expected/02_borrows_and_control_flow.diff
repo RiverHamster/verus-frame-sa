@@ -1,0 +1,125 @@
+--- examples/02_borrows_and_control_flow.rs
++++ examples/02_borrows_and_control_flow.rs.annotated
+@@ -25,30 +25,55 @@
+ }
+ 
+ impl Ctx {
+-    fn reset_left_count(&mut self) {
++    fn reset_left_count(&mut self)
++        ensures
++            final(self).dirty == old(self).dirty,
++            final(self).left.limit == old(self).left.limit,
++            final(self).right == old(self).right,
++    {
+         self.left.count = 0;
+     }
+ 
+-    fn reset_and_mark(&mut self) {
++    fn reset_and_mark(&mut self)
++        ensures
++            final(self).left.limit == old(self).left.limit,
++            final(self).right == old(self).right,
++    {
+         self.reset_left_count();
+         self.dirty = true;
+     }
+ }
+ 
+-fn update_chained(c: &mut Ctx) {
++fn update_chained(c: &mut Ctx)
++    ensures
++        final(c).dirty == old(c).dirty,
++        final(c).left.limit == old(c).left.limit,
++        final(c).right == old(c).right,
++{
+     let s = &mut c.left;
+     let x = &mut s.count;
+     *x = 1;
+ }
+ 
+-fn rebind_strong_update(c: &mut Ctx) {
++fn rebind_strong_update(c: &mut Ctx)
++    ensures
++        final(c).dirty == old(c).dirty,
++        final(c).left.limit == old(c).left.limit,
++        final(c).right.count == old(c).right.count,
++{
+     let mut r = &mut c.left;
+     r.count = 1;
+     r = &mut c.right;
+     r.limit = 2;
+ }
+ 
+-fn cond_tuple_join(c: &mut Ctx, other: &mut Stats, b: bool) {
++fn cond_tuple_join(c: &mut Ctx, other: &mut Stats, b: bool)
++    ensures
++        final(c).dirty == old(c).dirty,
++        final(c).left.limit == old(c).left.limit,
++        final(c).right == old(c).right,
++        final(other).limit == old(other).limit,
++{
+     let (x, y) = if b {
+         (&mut c.left, &mut c.right)
+     } else {
+@@ -58,12 +83,19 @@
+     let _ = y.limit;
+ }
+ 
+-fn swap_incoming_slots<'a>(mut pair: (&'a mut Stats, &'a mut Stats)) {
++fn swap_incoming_slots<'a>(mut pair: (&'a mut Stats, &'a mut Stats))
++    ensures
++        *final(pair.0) == *old(pair.0),
++        final(pair.1).limit == old(pair.1).limit,
++{
+     pair = (pair.1, pair.0);
+     pair.0.count = 1;
+ }
+ 
+-fn match_ergonomics_and_guard(c: &mut Ctx, tag: u32) {
++fn match_ergonomics_and_guard(c: &mut Ctx, tag: u32)
++    ensures
++        final(c).right.limit == old(c).right.limit,
++{
+     match &mut c.left {
+         Stats { count, .. } => {
+             *count = 1;
+@@ -82,7 +114,12 @@
+     }
+ }
+ 
+-fn match_or_distinct_origins(c: &mut Ctx, flag: bool) {
++fn match_or_distinct_origins(c: &mut Ctx, flag: bool)
++    ensures
++        final(c).dirty == old(c).dirty,
++        final(c).left.limit == old(c).left.limit,
++        final(c).right.limit == old(c).right.limit,
++{
+     match (flag, &mut c.left, &mut c.right) {
+         (true, x, y) | (false, y, x) => {
+             x.count = 1;
+@@ -91,7 +128,11 @@
+     }
+ }
+ 
+-fn early_return(c: &mut Ctx, b: bool) {
++fn early_return(c: &mut Ctx, b: bool)
++    ensures
++        final(c).left.limit == old(c).left.limit,
++        final(c).right == old(c).right,
++{
+     if b {
+         c.left.count = 1;
+         return;
+@@ -99,7 +140,11 @@
+     c.dirty = true;
+ }
+ 
+-fn caller_proof(c: &mut Ctx) {
++fn caller_proof(c: &mut Ctx)
++    ensures
++        final(c).left.limit == old(c).left.limit,
++        final(c).right.count == old(c).right.count,
++{
+     let left_lim = c.left.limit;
+     let right_cnt = c.right.count;
+     rebind_strong_update(c);

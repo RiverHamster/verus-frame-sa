@@ -44,6 +44,7 @@ pub mod datatype_to_air;
 pub mod def;
 mod early_exit_cf;
 pub mod expand_errors;
+pub mod frame_inference;
 pub mod headers;
 mod heuristics;
 pub mod interpreter;
