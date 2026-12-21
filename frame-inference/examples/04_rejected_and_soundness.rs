@@ -8,7 +8,6 @@
 //! - Storing `&mut T` inside an enum (`Option`), array (`[&mut T; 2]`), or `Box`
 //! - Ignoring cross-slot equalities and conditional `ensures` on callees
 //! - Accepting reversed equalities (`old == final`) and parent-level facts
-//! - Skipping uneditable destructured parameter patterns without leaking them to callers
 
 use vstd::prelude::*;
 
@@ -116,16 +115,6 @@ fn parent_fact_callee(c: &mut Ctx)
 
 fn caller_uses_parent_fact(c: &mut Ctx) {
     parent_fact_callee(c);
-}
-
-// Uneditable parameter pattern: cannot name `(a, _)` in signature -> skipped cleanly,
-// and `caller_of_uneditable` does NOT receive any leaked fact from it.
-fn uneditable_destructured((a, _): (&mut Stats, bool)) {
-    a.count = 1;
-}
-
-fn caller_of_uneditable(c: &mut Ctx) {
-    uneditable_destructured((&mut c.stats, false));
 }
 
 fn client_ok(c: &mut Ctx) {

@@ -1,6 +1,7 @@
 use crate::ast::{
-    BinaryOp, Expr, ExprX, FieldOpr, Function, LogicalOp, Path, Place, PlaceX, Typ, TypX, UnaryOp,
-    UnaryOpr, VarAt, VarIdent, VariantCheck,
+    BinaryOp, ByRef, CtorPrintStyle, Dt, Expr, ExprX, FieldOpr, Function, LogicalOp, Mode, Path,
+    Pattern, PatternX, Place, PlaceX, StmtX, Typ, TypX, UnaryOp, UnaryOpr, VarAt, VarIdent,
+    VariantCheck,
 };
 use crate::ast_util::undecorate_typ;
 use crate::frame_inference::mod_tree::{ModNode, WriteWitness, normalize_referent_path};
@@ -60,41 +61,142 @@ enum TimePoint {
     Final,
 }
 
+#[derive(Clone, Debug)]
+struct SlotBinding {
+    param_idx: usize,
+    prefix: Vec<FieldStep>,
+    /// True for spec-mode `let` bindings synthesized by Verus from destructured parameter patterns
+    /// (where Verus forbids `old(a)` and represents the pre-state as bare `a.field` / `*a`).
+    is_destructured: bool,
+}
+
 /// Extract all recognized unconditional frame facts from `func.x.ensure.0` (ordinary ensures).
 pub fn extract_contract_frames(
     func: &Function,
     classifier: &TypeClassifier<'_>,
 ) -> Vec<FrameKey> {
-    let mut param_map: HashMap<VarIdent, usize> = HashMap::new();
+    let mut slot_bindings: HashMap<VarIdent, SlotBinding> = HashMap::new();
     for (idx, param) in func.x.params.iter().enumerate() {
-        param_map.insert(param.x.name.clone(), idx);
+        slot_bindings.insert(
+            param.x.name.clone(),
+            SlotBinding { param_idx: idx, prefix: vec![], is_destructured: false },
+        );
     }
 
     let mut out: BTreeSet<FrameKey> = BTreeSet::new();
     for ensure_expr in func.x.ensure.0.iter() {
-        collect_frames_from_expr(ensure_expr, func, &param_map, classifier, &mut out);
+        collect_frames_from_expr(ensure_expr, func, &slot_bindings, classifier, &mut out);
     }
     out.into_iter().collect()
+}
+
+fn bind_destructure_pattern(
+    pat: &Pattern,
+    param_idx: usize,
+    prefix: &mut Vec<FieldStep>,
+    classifier: &TypeClassifier<'_>,
+    out: &mut HashMap<VarIdent, SlotBinding>,
+) {
+    match &pat.x {
+        PatternX::Wildcard => {}
+        PatternX::Var(binding) => {
+            if matches!(binding.by_ref, ByRef::No) {
+                out.insert(
+                    binding.name.clone(),
+                    SlotBinding { param_idx, prefix: prefix.clone(), is_destructured: true },
+                );
+            }
+        }
+        PatternX::Constructor(dt, variant, binders) => {
+            // Only traverse single-variant structs and tuples (no enums/unions).
+            let is_single_variant = match dt {
+                Dt::Tuple(_) => true,
+                Dt::Path(p) => classifier
+                    .datatypes()
+                    .get(p)
+                    .map(|d| d.x.variants.len() == 1)
+                    .unwrap_or(false),
+            };
+            if !is_single_variant {
+                return;
+            }
+            let is_tuple_style = match dt {
+                Dt::Tuple(_) => true,
+                Dt::Path(p) => classifier
+                    .datatypes()
+                    .get(p)
+                    .and_then(|d| d.x.variants.iter().find(|v| v.name == *variant))
+                    .map(|v| {
+                        matches!(v.ctor_style, CtorPrintStyle::Tuple | CtorPrintStyle::Parens)
+                    })
+                    .unwrap_or(false),
+            };
+            for b in binders.iter() {
+                let step = FieldStep {
+                    datatype: dt.clone(),
+                    variant: variant.clone(),
+                    field: b.name.clone(),
+                    is_tuple: is_tuple_style,
+                };
+                prefix.push(step);
+                bind_destructure_pattern(&b.a, param_idx, prefix, classifier, out);
+                prefix.pop();
+            }
+        }
+        _ => {}
+    }
 }
 
 fn collect_frames_from_expr(
     expr: &Expr,
     func: &Function,
-    param_map: &HashMap<VarIdent, usize>,
+    slot_bindings: &HashMap<VarIdent, SlotBinding>,
     classifier: &TypeClassifier<'_>,
     out: &mut BTreeSet<FrameKey>,
 ) {
     match &expr.x {
+        ExprX::Block(stmts, Some(tail)) => {
+            // Verus wraps ensures clauses of functions with destructured parameter patterns
+            // in `Block([StmtX::Decl { mode: Spec, init: Local(%paramN), .. }], expr)`.
+            let mut local_bindings = slot_bindings.clone();
+            for stmt in stmts.iter() {
+                match &stmt.x {
+                    StmtX::Decl {
+                        pattern,
+                        mode: Some((Mode::Spec, _)),
+                        init: Some(init_place),
+                        els: None,
+                        ..
+                    } => {
+                        if let Some((param_idx, mut base_slot, _)) =
+                            extract_slot_place(init_place, vec![], &local_bindings, classifier)
+                        {
+                            bind_destructure_pattern(
+                                pattern,
+                                param_idx,
+                                &mut base_slot,
+                                classifier,
+                                &mut local_bindings,
+                            );
+                        } else {
+                            return;
+                        }
+                    }
+                    _ => return,
+                }
+            }
+            collect_frames_from_expr(tail, func, &local_bindings, classifier, out);
+        }
         ExprX::Logical(LogicalOp::And, lhs, rhs)
         | ExprX::Binary(BinaryOp::BoolAndNoSC, lhs, rhs) => {
-            collect_frames_from_expr(lhs, func, param_map, classifier, out);
-            collect_frames_from_expr(rhs, func, param_map, classifier, out);
+            collect_frames_from_expr(lhs, func, slot_bindings, classifier, out);
+            collect_frames_from_expr(rhs, func, slot_bindings, classifier, out);
         }
         ExprX::Binary(BinaryOp::Eq(_), lhs, rhs) => {
-            let Some((tp1, key1)) = extract_state_ref_expr(lhs, func, param_map, classifier) else {
+            let Some((tp1, key1)) = extract_state_ref_expr(lhs, func, slot_bindings, classifier) else {
                 return;
             };
-            let Some((tp2, key2)) = extract_state_ref_expr(rhs, func, param_map, classifier) else {
+            let Some((tp2, key2)) = extract_state_ref_expr(rhs, func, slot_bindings, classifier) else {
                 return;
             };
             if tp1 != tp2 && key1 == key2 {
@@ -152,11 +254,12 @@ fn resolve_param_slot_referent(
     }
 }
 
-/// Parse an expression representing either `final(slot).ref_path` or `old(slot).ref_path`.
+/// Parse an expression representing either `final(slot).ref_path` or `old(slot).ref_path`
+/// (or bare `slot.ref_path` for a destructured parameter binding).
 fn extract_state_ref_expr(
     expr: &Expr,
     func: &Function,
-    param_map: &HashMap<VarIdent, usize>,
+    slot_bindings: &HashMap<VarIdent, SlotBinding>,
     classifier: &TypeClassifier<'_>,
 ) -> Option<(TimePoint, FrameKey)> {
     let mut rev_ref_path: Vec<FieldStep> = Vec::new();
@@ -169,7 +272,7 @@ fn extract_state_ref_expr(
                     place,
                     rev_ref_path,
                     func,
-                    param_map,
+                    slot_bindings,
                     classifier,
                 );
             }
@@ -178,8 +281,8 @@ fn extract_state_ref_expr(
                 cur_expr = inner;
             }
             ExprX::Unary(UnaryOp::MutRefFuture(_), slot_expr) => {
-                let (param_idx, slot_path) =
-                    extract_slot_expr(slot_expr, param_map, classifier)?;
+                let (param_idx, slot_path, _) =
+                    extract_slot_expr(slot_expr, slot_bindings, classifier)?;
                 let referent_typ =
                     resolve_param_slot_referent(func, param_idx, &slot_path, classifier)?;
                 rev_ref_path.reverse();
@@ -193,28 +296,30 @@ fn extract_state_ref_expr(
                 ));
             }
             ExprX::Unary(UnaryOp::MutRefCurrent, inner) => {
-                // e.g. MutRefCurrent(Old(slot)) or MutRefCurrent(VarAt(slot, Pre))
-                if let ExprX::Old(slot_expr) = &inner.x {
-                    let (param_idx, slot_path) =
-                        extract_slot_expr(slot_expr, param_map, classifier)?;
-                    let referent_typ =
-                        resolve_param_slot_referent(func, param_idx, &slot_path, classifier)?;
-                    rev_ref_path.reverse();
-                    let norm = normalize_referent_path(&referent_typ, &rev_ref_path, classifier);
-                    if norm.hit_cutoff {
-                        return None;
-                    }
-                    return Some((
-                        TimePoint::Old,
-                        FrameKey { param_idx, slot_path, referent_path: norm.path },
-                    ));
+                // e.g. MutRefCurrent(Old(slot)) or bare MutRefCurrent(destructured_slot)
+                let slot_res = if let ExprX::Old(slot_expr) = &inner.x {
+                    extract_slot_expr(slot_expr, slot_bindings, classifier)
+                } else {
+                    extract_slot_expr(inner, slot_bindings, classifier)
+                        .filter(|(_, _, is_destr)| *is_destr)
+                };
+                let (param_idx, slot_path, _) = slot_res?;
+                let referent_typ =
+                    resolve_param_slot_referent(func, param_idx, &slot_path, classifier)?;
+                rev_ref_path.reverse();
+                let norm = normalize_referent_path(&referent_typ, &rev_ref_path, classifier);
+                if norm.hit_cutoff {
+                    return None;
                 }
-                return None;
+                return Some((
+                    TimePoint::Old,
+                    FrameKey { param_idx, slot_path, referent_path: norm.path },
+                ));
             }
             ExprX::Old(inner) => {
                 // Handle `old(c.stats.limit)` or `old(*c)` directly inside `Old(...)`
                 let (param_idx, slot_path, inner_ref_path) =
-                    extract_derefed_slot_expr(inner, param_map, classifier)?;
+                    extract_derefed_slot_expr(inner, slot_bindings, classifier)?;
                 let referent_typ =
                     resolve_param_slot_referent(func, param_idx, &slot_path, classifier)?;
                 rev_ref_path.reverse();
@@ -238,7 +343,7 @@ fn extract_state_ref_place(
     place: &Place,
     mut rev_ref_path: Vec<FieldStep>,
     func: &Function,
-    param_map: &HashMap<VarIdent, usize>,
+    slot_bindings: &HashMap<VarIdent, SlotBinding>,
     classifier: &TypeClassifier<'_>,
 ) -> Option<(TimePoint, FrameKey)> {
     let mut cur_place = place;
@@ -251,8 +356,8 @@ fn extract_state_ref_place(
             PlaceX::Temporary(inner_expr) => {
                 match &inner_expr.x {
                     ExprX::Unary(UnaryOp::MutRefFuture(_), slot_expr) => {
-                        let (param_idx, slot_path) =
-                            extract_slot_expr(slot_expr, param_map, classifier)?;
+                        let (param_idx, slot_path, _) =
+                            extract_slot_expr(slot_expr, slot_bindings, classifier)?;
                         let referent_typ =
                             resolve_param_slot_referent(func, param_idx, &slot_path, classifier)?;
                         rev_ref_path.reverse();
@@ -269,7 +374,7 @@ fn extract_state_ref_place(
                     ExprX::Old(inner) => {
                         // `old(c.stats).limit`
                         let (param_idx, slot_path, inner_ref_path) =
-                            extract_derefed_slot_expr(inner, param_map, classifier)?;
+                            extract_derefed_slot_expr(inner, slot_bindings, classifier)?;
                         let referent_typ =
                             resolve_param_slot_referent(func, param_idx, &slot_path, classifier)?;
                         rev_ref_path.reverse();
@@ -288,30 +393,39 @@ fn extract_state_ref_place(
                 }
             }
             PlaceX::DerefMut(inner_place) => {
-                // `old(c).stats.limit` lowers to:
-                // Field(limit, Field(stats, DerefMut(Temporary(Old(ReadPlace(Local(c)))))))
-                match &inner_place.x {
+                // Either:
+                // 1. `old(c).stats.limit` -> DerefMut(Temporary(Old(ReadPlace(Local(c)))))
+                // 2. `a.limit` / `pair.0.limit` for a destructured parameter binding ->
+                //    DerefMut(Local(a)) / DerefMut(Field(0, Local(pair)))
+                let (param_idx, slot_path) = match &inner_place.x {
                     PlaceX::Temporary(old_expr) => {
                         let ExprX::Old(slot_expr) = &old_expr.x else {
                             return None;
                         };
-                        let (param_idx, slot_path) =
-                            extract_slot_expr(slot_expr, param_map, classifier)?;
-                        let referent_typ =
-                            resolve_param_slot_referent(func, param_idx, &slot_path, classifier)?;
-                        rev_ref_path.reverse();
-                        let norm =
-                            normalize_referent_path(&referent_typ, &rev_ref_path, classifier);
-                        if norm.hit_cutoff {
+                        let (idx, path, _) =
+                            extract_slot_expr(slot_expr, slot_bindings, classifier)?;
+                        (idx, path)
+                    }
+                    _ => {
+                        let (idx, path, is_destr) =
+                            extract_slot_place(inner_place, vec![], slot_bindings, classifier)?;
+                        if !is_destr {
                             return None;
                         }
-                        return Some((
-                            TimePoint::Old,
-                            FrameKey { param_idx, slot_path, referent_path: norm.path },
-                        ));
+                        (idx, path)
                     }
-                    _ => return None,
+                };
+                let referent_typ =
+                    resolve_param_slot_referent(func, param_idx, &slot_path, classifier)?;
+                rev_ref_path.reverse();
+                let norm = normalize_referent_path(&referent_typ, &rev_ref_path, classifier);
+                if norm.hit_cutoff {
+                    return None;
                 }
+                return Some((
+                    TimePoint::Old,
+                    FrameKey { param_idx, slot_path, referent_path: norm.path },
+                ));
             }
             _ => return None,
         }
@@ -319,22 +433,25 @@ fn extract_state_ref_place(
 }
 
 /// Extracts a direct parameter slot path `param.f1.f2` (no `DerefMut`) from an expression.
+/// Returns `(param_idx, full_slot_path, is_destructured_binding)`.
 fn extract_slot_expr(
     expr: &Expr,
-    param_map: &HashMap<VarIdent, usize>,
+    slot_bindings: &HashMap<VarIdent, SlotBinding>,
     classifier: &TypeClassifier<'_>,
-) -> Option<(usize, Vec<FieldStep>)> {
+) -> Option<(usize, Vec<FieldStep>, bool)> {
     let mut rev_slot: Vec<FieldStep> = Vec::new();
     let mut cur = expr;
     loop {
         match &cur.x {
             ExprX::ReadPlace(place, _) => {
-                return extract_slot_place(place, rev_slot, param_map, classifier);
+                return extract_slot_place(place, rev_slot, slot_bindings, classifier);
             }
             ExprX::Var(v) | ExprX::VarAt(v, VarAt::Pre) => {
-                let &idx = param_map.get(v)?;
+                let binding = slot_bindings.get(v)?;
                 rev_slot.reverse();
-                return Some((idx, rev_slot));
+                let mut full = binding.prefix.clone();
+                full.extend(rev_slot);
+                return Some((binding.param_idx, full, binding.is_destructured));
             }
             ExprX::UnaryOpr(UnaryOpr::Field(f), inner) => {
                 rev_slot.push(field_opr_to_step(f, classifier)?);
@@ -348,9 +465,9 @@ fn extract_slot_expr(
 fn extract_slot_place(
     place: &Place,
     mut rev_slot: Vec<FieldStep>,
-    param_map: &HashMap<VarIdent, usize>,
+    slot_bindings: &HashMap<VarIdent, SlotBinding>,
     classifier: &TypeClassifier<'_>,
-) -> Option<(usize, Vec<FieldStep>)> {
+) -> Option<(usize, Vec<FieldStep>, bool)> {
     let mut cur = place;
     loop {
         match &cur.x {
@@ -359,9 +476,11 @@ fn extract_slot_place(
                 cur = inner;
             }
             PlaceX::Local(v) => {
-                let &idx = param_map.get(v)?;
+                let binding = slot_bindings.get(v)?;
                 rev_slot.reverse();
-                return Some((idx, rev_slot));
+                let mut full = binding.prefix.clone();
+                full.extend(rev_slot);
+                return Some((binding.param_idx, full, binding.is_destructured));
             }
             _ => return None,
         }
@@ -371,7 +490,7 @@ fn extract_slot_place(
 /// Extracts `(*param.slot_path).ref_path` from an expression inside `Old(...)`.
 fn extract_derefed_slot_expr(
     expr: &Expr,
-    param_map: &HashMap<VarIdent, usize>,
+    slot_bindings: &HashMap<VarIdent, SlotBinding>,
     classifier: &TypeClassifier<'_>,
 ) -> Option<(usize, Vec<FieldStep>, Vec<FieldStep>)> {
     let mut rev_ref: Vec<FieldStep> = Vec::new();
@@ -387,8 +506,8 @@ fn extract_derefed_slot_expr(
                             cur_p = inner;
                         }
                         PlaceX::DerefMut(slot_place) => {
-                            let (idx, slot_path) =
-                                extract_slot_place(slot_place, vec![], param_map, classifier)?;
+                            let (idx, slot_path, _) =
+                                extract_slot_place(slot_place, vec![], slot_bindings, classifier)?;
                             rev_ref.reverse();
                             return Some((idx, slot_path, rev_ref));
                         }
@@ -401,7 +520,8 @@ fn extract_derefed_slot_expr(
                 cur = inner;
             }
             ExprX::Unary(UnaryOp::MutRefCurrent, slot_expr) => {
-                let (idx, slot_path) = extract_slot_expr(slot_expr, param_map, classifier)?;
+                let (idx, slot_path, _) =
+                    extract_slot_expr(slot_expr, slot_bindings, classifier)?;
                 rev_ref.reverse();
                 return Some((idx, slot_path, rev_ref));
             }

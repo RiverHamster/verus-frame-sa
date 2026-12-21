@@ -1,6 +1,6 @@
 --- examples/04_rejected_and_soundness.rs
 +++ examples/04_rejected_and_soundness.rs.annotated
-@@ -100,7 +100,10 @@
+@@ -99,7 +99,10 @@
      unimplemented!()
  }
  
@@ -12,7 +12,7 @@
      tricky_callee((a, b), flag);
      other.count = 1;
  }
-@@ -114,7 +117,10 @@
+@@ -113,11 +116,17 @@
      unimplemented!()
  }
  
@@ -22,18 +22,6 @@
 +        final(c).stats == old(c).stats, /* > auto-derived */
 +{
      parent_fact_callee(c);
- }
- 
-@@ -124,11 +130,17 @@
-     a.count = 1;
- }
- 
--fn caller_of_uneditable(c: &mut Ctx) {
-+fn caller_of_uneditable(c: &mut Ctx)
-+    ensures
-+        final(c).dirty == old(c).dirty, /* > auto-derived */
-+{
-     uneditable_destructured((&mut c.stats, false));
  }
  
 -fn client_ok(c: &mut Ctx) {

@@ -1,4 +1,6 @@
-use crate::schema::{AnalyzerFunctionReport, AppliedFunctionEdit, JsonClause, UneditableProposal};
+use crate::schema::{
+    AnalyzerFunctionReport, AppliedFunctionEdit, JsonFieldStep, UneditableProposal,
+};
 use proc_macro2::{LineColumn, Span as PmSpan};
 use quote::ToTokens;
 use std::collections::BTreeMap;
@@ -182,16 +184,80 @@ struct TextEdit {
     clauses: Vec<String>,
 }
 
-/// Checks whether parameter `param_idx` can be named directly in `sig` (e.g. `self` or a simple
-/// identifier pattern like `c` / `mut c`, NOT a destructured tuple pattern `(a, b)` or wildcard `_`).
-fn signature_param_name(sig: &Signature, param_idx: usize) -> Option<String> {
+/// Resolves `(param_idx, slot_path)` against `sig.inputs[param_idx]` in the unexpanded source
+/// signature, descending into destructuring tuple/struct patterns (`(a, _)`, `Handle { pair }`,
+/// `Handle { pair: (s, _) }`, etc.) when present.
+///
+/// Returns `(ident_name, remaining_slot_path, is_destructured)`:
+/// - `is_destructured == false`: top-level `self` or `Pat::Ident`, so pre-state uses `old(...)`.
+/// - `is_destructured == true`: destructured sub-binding (Verus forbids `old(a)` on local
+///   destructured bindings and treats bare `a.field` / `*a` as the entry pre-state).
+/// - `None`: the slot is matched by a wildcard `_`, omitted via `..`, or otherwise unnamable.
+fn resolve_signature_slot<'a>(
+    sig: &Signature,
+    param_idx: usize,
+    slot_path: &'a [JsonFieldStep],
+) -> Option<(String, &'a [JsonFieldStep], bool)> {
     let arg = sig.inputs.iter().nth(param_idx)?;
     match &arg.kind {
-        FnArgKind::Receiver(_) => Some("self".to_string()),
-        FnArgKind::Typed(pat_ty) => match &*pat_ty.pat {
-            Pat::Ident(pat_ident) => Some(pat_ident.ident.to_string()),
-            _ => None,
-        },
+        FnArgKind::Receiver(_) => Some(("self".to_string(), slot_path, false)),
+        FnArgKind::Typed(pat_ty) => resolve_pat_slot(&pat_ty.pat, slot_path, false),
+    }
+}
+
+fn resolve_pat_slot<'a>(
+    pat: &Pat,
+    rem: &'a [JsonFieldStep],
+    destructured: bool,
+) -> Option<(String, &'a [JsonFieldStep], bool)> {
+    match pat {
+        Pat::Paren(p) => resolve_pat_slot(&p.pat, rem, destructured),
+        Pat::Type(p) => resolve_pat_slot(&p.pat, rem, destructured),
+        Pat::Ident(pat_ident) => {
+            if pat_ident.by_ref.is_some() || pat_ident.subpat.is_some() {
+                return None;
+            }
+            Some((pat_ident.ident.to_string(), rem, destructured))
+        }
+        Pat::Tuple(pat_tuple) => {
+            let step = rem.first()?;
+            if !step.is_tuple {
+                return None;
+            }
+            let idx: usize = step.field.parse().ok()?;
+            let rest_pos = pat_tuple.elems.iter().position(|e| matches!(e, Pat::Rest(_)));
+            if let Some(rp) = rest_pos {
+                if idx >= rp {
+                    return None;
+                }
+            }
+            let elem = pat_tuple.elems.iter().nth(idx)?;
+            resolve_pat_slot(elem, &rem[1..], true)
+        }
+        Pat::TupleStruct(pat_ts) => {
+            let step = rem.first()?;
+            if !step.is_tuple {
+                return None;
+            }
+            let idx: usize = step.field.parse().ok()?;
+            let rest_pos = pat_ts.elems.iter().position(|e| matches!(e, Pat::Rest(_)));
+            if let Some(rp) = rest_pos {
+                if idx >= rp {
+                    return None;
+                }
+            }
+            let elem = pat_ts.elems.iter().nth(idx)?;
+            resolve_pat_slot(elem, &rem[1..], true)
+        }
+        Pat::Struct(pat_struct) => {
+            let step = rem.first()?;
+            let field_pat = pat_struct.fields.iter().find(|fp| match &fp.member {
+                verus_syn::Member::Named(id) => *id == step.field,
+                verus_syn::Member::Unnamed(idx) => idx.index.to_string() == step.field,
+            })?;
+            resolve_pat_slot(&field_pat.pat, &rem[1..], true)
+        }
+        _ => None,
     }
 }
 
@@ -253,21 +319,34 @@ fn advance_past_same_line_comment(src: &str, from: usize, limit: usize) -> Optio
     }
 }
 
-fn render_clause_with_name(clause: &JsonClause, param_name: &str) -> String {
-    let mut slot_expr = param_name.to_string();
-    for step in &clause.slot_path {
+fn render_clause_for_slot(
+    ident: &str,
+    rem_slot_path: &[JsonFieldStep],
+    referent_path: &[JsonFieldStep],
+    is_destructured: bool,
+) -> String {
+    let mut slot_expr = ident.to_string();
+    for step in rem_slot_path {
         slot_expr.push('.');
         slot_expr.push_str(&step.field);
     }
-    if clause.referent_path.is_empty() {
-        format!("*final({}) == *old({})", slot_expr, slot_expr)
+    if referent_path.is_empty() {
+        if is_destructured {
+            format!("*final({}) == *{}", slot_expr, slot_expr)
+        } else {
+            format!("*final({}) == *old({})", slot_expr, slot_expr)
+        }
     } else {
         let mut ref_suffix = String::new();
-        for step in &clause.referent_path {
+        for step in referent_path {
             ref_suffix.push('.');
             ref_suffix.push_str(&step.field);
         }
-        format!("final({}){} == old({}){}", slot_expr, ref_suffix, slot_expr, ref_suffix)
+        if is_destructured {
+            format!("final({}){} == {}{}", slot_expr, ref_suffix, slot_expr, ref_suffix)
+        } else {
+            format!("final({}){} == old({}){}", slot_expr, ref_suffix, slot_expr, ref_suffix)
+        }
     }
 }
 
@@ -646,13 +725,18 @@ pub fn apply_round_edits(
 
         let target_fn = matches[0];
 
-        // Validate every proposed clause's parameter can be named in the source signature.
+        // Validate every proposed clause's slot can be named in the source signature.
         let mut editable_clauses = Vec::new();
         let mut unnamable_clauses = Vec::new();
         for clause in &func.proposed_clauses {
-            match signature_param_name(&target_fn.sig, clause.param_idx) {
-                Some(sig_name) => {
-                    editable_clauses.push(render_clause_with_name(clause, &sig_name));
+            match resolve_signature_slot(&target_fn.sig, clause.param_idx, &clause.slot_path) {
+                Some((ident, rem_slot, is_destructured)) => {
+                    editable_clauses.push(render_clause_for_slot(
+                        &ident,
+                        rem_slot,
+                        &clause.referent_path,
+                        is_destructured,
+                    ));
                 }
                 None => {
                     unnamable_clauses.push(clause.rendered.clone());
@@ -665,7 +749,7 @@ pub fn apply_round_edits(
                 round,
                 fun_path: func.fun_path.clone(),
                 clauses: unnamable_clauses,
-                reason: "parameter pattern cannot be named directly in signature (e.g., wildcard or destructured parameter)".to_string(),
+                reason: "parameter slot cannot be named in signature (e.g., wildcard `_` or omitted `..` pattern)".to_string(),
             });
         }
 
@@ -885,7 +969,7 @@ fn strip_verus_ensures_from_items(items: &mut [Item], inside_verus: bool) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{JsonFieldStep, JsonSpan};
+    use crate::schema::{JsonClause, JsonFieldStep, JsonSpan};
 
     fn mk_fn_report(
         file: &str,
@@ -925,7 +1009,19 @@ mod tests {
         }
     }
 
-    fn clause(param_idx: usize, param: &str, ref_fields: &[&str]) -> JsonClause {
+    fn clause_with_slot(
+        param_idx: usize,
+        param: &str,
+        slot_fields: &[&str],
+        ref_fields: &[&str],
+    ) -> JsonClause {
+        let slot_path: Vec<JsonFieldStep> = slot_fields
+            .iter()
+            .map(|f| JsonFieldStep {
+                field: (*f).to_string(),
+                is_tuple: f.chars().all(|c| c.is_ascii_digit()),
+            })
+            .collect();
         let referent_path: Vec<JsonFieldStep> = ref_fields
             .iter()
             .map(|f| JsonFieldStep {
@@ -933,23 +1029,32 @@ mod tests {
                 is_tuple: f.chars().all(|c| c.is_ascii_digit()),
             })
             .collect();
+        let mut slot_expr = param.to_string();
+        for f in slot_fields {
+            slot_expr.push('.');
+            slot_expr.push_str(f);
+        }
         let mut suffix = String::new();
         for f in ref_fields {
             suffix.push('.');
             suffix.push_str(f);
         }
         let rendered = if suffix.is_empty() {
-            format!("*final({param}) == *old({param})")
+            format!("*final({slot_expr}) == *old({slot_expr})")
         } else {
-            format!("final({param}){suffix} == old({param}){suffix}")
+            format!("final({slot_expr}){suffix} == old({slot_expr}){suffix}")
         };
         JsonClause {
             param_idx,
             param_spelling: param.to_string(),
-            slot_path: vec![],
+            slot_path,
             referent_path,
             rendered,
         }
+    }
+
+    fn clause(param_idx: usize, param: &str, ref_fields: &[&str]) -> JsonClause {
+        clause_with_slot(param_idx, param, &[], ref_fields)
     }
 
     #[test]
@@ -978,6 +1083,8 @@ verus! {
     fn destructured_param((a, _): (&mut Ctx, u32)) {
         a.a = 1;
     }
+
+    fn wildcard_param((_, _): (&mut Ctx, u32)) {}
 }
 "#;
         let f1 = mk_fn_report(
@@ -999,15 +1106,23 @@ verus! {
             src,
             "fn destructured_param((a, _): (&mut Ctx, u32))",
             "destructured_param",
-            vec![clause(0, "a", &["b"])],
+            vec![clause_with_slot(0, "%param", &["0"], &["b"])],
+        );
+        let f4 = mk_fn_report(
+            "mem.rs",
+            src,
+            "fn wildcard_param((_, _): (&mut Ctx, u32))",
+            "wildcard_param",
+            vec![clause_with_slot(0, "%param", &["0"], &[])],
         );
 
-        let res = apply_round_edits(src, Path::new("mem.rs"), 1, &[f1, f2, f3]).unwrap();
-        assert_eq!(res.applied_edits.len(), 2);
+        let res = apply_round_edits(src, Path::new("mem.rs"), 1, &[f1, f2, f3, f4]).unwrap();
+        assert_eq!(res.applied_edits.len(), 3);
         assert_eq!(res.skipped_proposals.len(), 1);
         assert!(res.new_source.contains("// keep this comment!"));
         assert!(res.new_source.contains("final(c).b == old(c).b, /* > auto-derived */"));
         assert!(res.new_source.contains("*final(c) == *old(c), /* > auto-derived */"));
+        assert!(res.new_source.contains("final(a).b == a.b, /* > auto-derived */"));
         // Check `ensures` was inserted BEFORE `returns`!
         let pos_ens = res.new_source.find("*final(c) == *old(c), /* > auto-derived */").unwrap();
         let pos_ret = res.new_source.find("returns c.a,").unwrap();

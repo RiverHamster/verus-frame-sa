@@ -262,12 +262,110 @@ fn test_example_04_rejected_soundness_and_uneditable_isolation() {
         inferred_clauses(find_fn(&res.report, "caller_uses_parent_fact")),
         vec!["final(c).stats == old(c).stats"]
     );
-    // Uneditable callee must NOT leak `stats.limit` to `caller_of_uneditable`!
+    assert!(res.report["uneditable_proposals"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn test_destructured_parameter_patterns_and_propagation() {
+    let src = r#"use vstd::prelude::*;
+verus! {
+    struct Stats { count: u32, limit: u32 }
+    struct Ctx { stats: Stats, dirty: bool }
+    struct Handle<'a> { pair: (&'a mut Stats, bool) }
+
+    fn destr_tuple((a, _): (&mut Stats, bool)) {
+        a.count = 1;
+    }
+
+    fn destr_whole((a, _): (&mut Stats, bool)) {
+        let _ = a.count;
+    }
+
+    fn destr_struct_partial(Handle { pair }: Handle<'_>) {
+        pair.0.count = 1;
+    }
+
+    fn destr_struct_nested(Handle { pair: (s, _) }: Handle<'_>) {
+        s.count = 1;
+    }
+
+    fn destr_mixed(c: &mut Ctx, (a, _): (&mut Stats, bool)) {
+        c.stats.count = 1;
+        a.count = 2;
+    }
+
+    fn caller(c: &mut Ctx, other: &mut Stats) {
+        let lim = c.stats.limit;
+        let olim = other.limit;
+        destr_tuple((&mut c.stats, false));
+        assert(c.stats.limit == lim);
+        let cnt = c.stats.count;
+        destr_whole((&mut c.stats, false));
+        assert(c.stats.count == cnt && c.stats.limit == lim);
+        destr_struct_partial(Handle { pair: (&mut c.stats, false) });
+        assert(c.stats.limit == lim);
+        destr_struct_nested(Handle { pair: (&mut c.stats, false) });
+        assert(c.stats.limit == lim);
+        destr_mixed(c, (other, true));
+        assert(c.stats.limit == lim && other.limit == olim);
+    }
+
+    fn main() {}
+}
+"#;
+    let res = run_driver_on_str("destr.rs", src, &[]);
+    assert_eq!(res.exit_code, 0, "stderr:\n{}\nannotated:\n{}", res.stderr, res.annotated);
+    assert_eq!(res.report["convergence_status"], "converged");
+    assert_eq!(res.report["verification_status"], "verified");
+    assert_eq!(res.report["baseline_verification"]["errors"], 1);
+    assert_eq!(res.report["final_verification"]["errors"], 0);
+    assert!(res.annotated.contains("final(a).limit == a.limit,"));
+    assert!(res.annotated.contains("*final(a) == *a,"));
+    assert!(res.annotated.contains("final(pair.0).limit == pair.0.limit,"));
+    assert!(res.annotated.contains("final(s).limit == s.limit,"));
     assert_eq!(
-        inferred_clauses(find_fn(&res.report, "caller_of_uneditable")),
+        inferred_clauses(find_fn(&res.report, "caller")),
+        vec![
+            "final(c).dirty == old(c).dirty",
+            "final(c).stats.limit == old(c).stats.limit",
+            "final(other).limit == old(other).limit",
+        ]
+    );
+
+    // Idempotence check on destructured contracts:
+    let idem = run_driver_on_str("destr_idem.rs", &res.annotated, &["--no-baseline"]);
+    assert_eq!(idem.exit_code, 0);
+    assert_eq!(idem.report["convergence_status"], "no_edits_needed");
+    assert_eq!(idem.report["total_clauses_added"], 0);
+    assert!(idem.diff.is_empty());
+    assert_eq!(idem.report["verification_status"], "verified");
+}
+
+#[test]
+fn test_uneditable_wildcard_parameter_isolation() {
+    let src = r#"use vstd::prelude::*;
+verus! {
+    struct Stats { count: u32, limit: u32 }
+    struct Ctx { stats: Stats, dirty: bool }
+
+    fn uneditable_wildcard((_, _): (&mut Stats, bool)) {}
+
+    fn caller_of_wildcard(c: &mut Ctx) {
+        uneditable_wildcard((&mut c.stats, false));
+    }
+
+    fn main() {}
+}
+"#;
+    let res = run_driver_on_str("wild.rs", src, &["--no-baseline"]);
+    assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
+    assert_eq!(res.report["verification_status"], "verified");
+    assert!(!res.report["uneditable_proposals"].as_array().unwrap().is_empty());
+    // Uneditable wildcard callee must NOT leak `stats` preservation to `caller_of_wildcard`!
+    assert_eq!(
+        inferred_clauses(find_fn(&res.report, "caller_of_wildcard")),
         vec!["final(c).dirty == old(c).dirty"]
     );
-    assert!(!res.report["uneditable_proposals"].as_array().unwrap().is_empty());
 }
 
 #[test]
