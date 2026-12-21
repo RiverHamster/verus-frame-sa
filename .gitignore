@@ -8,3 +8,4 @@
 
 source/vstd/Cargo.lock
 /frame-inference/driver/target
+/frame-inference/demo-output

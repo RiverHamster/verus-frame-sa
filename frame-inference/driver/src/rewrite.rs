@@ -203,30 +203,54 @@ fn line_indent_at(src: &str, byte_pos: usize) -> String {
         .collect()
 }
 
-/// Advance past horizontal whitespace and an optional trailing `// ...` comment on the same line,
-/// stopping right AFTER the newline if one is found.
+const AUTO_DERIVED_COMMENT: &str = " /* > auto-derived */";
+
+/// Advance past horizontal whitespace and optional same-line comments (`// ...` or single-line
+/// `/* ... */`), stopping right AFTER the newline if one is found.
 fn advance_past_same_line_comment(src: &str, from: usize, limit: usize) -> Option<usize> {
     let slice = &src[from..limit];
     let mut i = 0usize;
     let bytes = slice.as_bytes();
-    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
-        i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b'\r' {
-        i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b'\n' {
-        return Some(from + i + 1);
-    }
-    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-        while i < bytes.len() && bytes[i] != b'\n' {
+    loop {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'\r' {
             i += 1;
         }
         if i < bytes.len() && bytes[i] == b'\n' {
             return Some(from + i + 1);
         }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'\n' {
+                return Some(from + i + 1);
+            }
+            return None;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let mut j = i + 2;
+            let mut closed = false;
+            while j + 1 < bytes.len() {
+                if bytes[j] == b'\n' {
+                    return None;
+                }
+                if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                    i = j + 2;
+                    closed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !closed {
+                return None;
+            }
+            continue;
+        }
+        return None;
     }
-    None
 }
 
 fn render_clause_with_name(clause: &JsonClause, param_name: &str) -> String {
@@ -297,7 +321,9 @@ fn plan_fn_edit(
                 for c in &clauses {
                     replacement.push_str(&clause_indent);
                     replacement.push_str(c);
-                    replacement.push_str(",\n");
+                    replacement.push(',');
+                    replacement.push_str(AUTO_DERIVED_COMMENT);
+                    replacement.push('\n');
                 }
                 Ok(TextEdit {
                     start: after_line,
@@ -314,6 +340,7 @@ fn plan_fn_edit(
                     replacement.push(' ');
                     replacement.push_str(c);
                     replacement.push(',');
+                    replacement.push_str(AUTO_DERIVED_COMMENT);
                 }
                 Ok(TextEdit {
                     start: comma_end,
@@ -337,7 +364,9 @@ fn plan_fn_edit(
                 for c in &clauses {
                     replacement.push_str(&clause_indent);
                     replacement.push_str(c);
-                    replacement.push_str(",\n");
+                    replacement.push(',');
+                    replacement.push_str(AUTO_DERIVED_COMMENT);
+                    replacement.push('\n');
                 }
                 Ok(TextEdit {
                     start: last_expr_end,
@@ -355,6 +384,7 @@ fn plan_fn_edit(
                     replacement.push_str(&clause_indent);
                     replacement.push_str(c);
                     replacement.push(',');
+                    replacement.push_str(AUTO_DERIVED_COMMENT);
                 }
                 replacement.push('\n');
                 replacement.push_str(&fn_indent);
@@ -386,7 +416,9 @@ fn plan_fn_edit(
             for c in &clauses {
                 replacement.push_str(&clause_indent);
                 replacement.push_str(c);
-                replacement.push_str(",\n");
+                replacement.push(',');
+                replacement.push_str(AUTO_DERIVED_COMMENT);
+                replacement.push('\n');
             }
             Ok(TextEdit {
                 start: after_line,
@@ -398,7 +430,7 @@ fn plan_fn_edit(
             })
         } else {
             // Single-line header: e.g. `fn tick(h: Handle<'_>) {`
-            // Insert `\n    ensures\n        ...,\n` between `anchor_end` and `next_start`,
+            // Insert `\n    ensures\n        ..., /* > auto-derived */\n` between `anchor_end` and `next_start`,
             // consuming only horizontal whitespace immediately before `{` (if no comments between).
             let between = &src[anchor_end..next_start];
             let has_comment = between.contains("//") || between.contains("/*");
@@ -410,7 +442,9 @@ fn plan_fn_edit(
                 for c in &clauses {
                     replacement.push_str(&clause_indent);
                     replacement.push_str(c);
-                    replacement.push_str(",\n");
+                    replacement.push(',');
+                    replacement.push_str(AUTO_DERIVED_COMMENT);
+                    replacement.push('\n');
                 }
                 replacement.push_str(&fn_indent);
                 Ok(TextEdit {
@@ -430,7 +464,9 @@ fn plan_fn_edit(
                 for c in &clauses {
                     replacement.push_str(&clause_indent);
                     replacement.push_str(c);
-                    replacement.push_str(",\n");
+                    replacement.push(',');
+                    replacement.push_str(AUTO_DERIVED_COMMENT);
+                    replacement.push('\n');
                 }
                 replacement.push_str(&fn_indent);
                 Ok(TextEdit {
@@ -970,11 +1006,25 @@ verus! {
         assert_eq!(res.applied_edits.len(), 2);
         assert_eq!(res.skipped_proposals.len(), 1);
         assert!(res.new_source.contains("// keep this comment!"));
-        assert!(res.new_source.contains("final(c).b == old(c).b,"));
-        assert!(res.new_source.contains("*final(c) == *old(c),"));
+        assert!(res.new_source.contains("final(c).b == old(c).b, /* > auto-derived */"));
+        assert!(res.new_source.contains("*final(c) == *old(c), /* > auto-derived */"));
         // Check `ensures` was inserted BEFORE `returns`!
-        let pos_ens = res.new_source.find("*final(c) == *old(c),").unwrap();
+        let pos_ens = res.new_source.find("*final(c) == *old(c), /* > auto-derived */").unwrap();
         let pos_ret = res.new_source.find("returns c.a,").unwrap();
         assert!(pos_ens < pos_ret);
+
+        // Second round appending after an existing `/* > auto-derived */` line must place the new
+        // clause cleanly on the following line without splitting the comment.
+        let f1_r2 = mk_fn_report(
+            "mem.rs",
+            &res.new_source,
+            "fn with_existing(c: &mut Ctx)",
+            "with_existing",
+            vec![clause(0, "c", &["a"])],
+        );
+        let res2 = apply_round_edits(&res.new_source, Path::new("mem.rs"), 2, &[f1_r2]).unwrap();
+        assert!(res2.new_source.contains(
+            "final(c).b == old(c).b, /* > auto-derived */\n            final(c).a == old(c).a, /* > auto-derived */"
+        ));
     }
 }

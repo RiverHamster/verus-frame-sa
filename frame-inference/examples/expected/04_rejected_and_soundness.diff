@@ -7,7 +7,7 @@
 -fn caller_ignores_tricky(a: &mut Stats, b: &mut Stats, other: &mut Stats, flag: bool) {
 +fn caller_ignores_tricky(a: &mut Stats, b: &mut Stats, other: &mut Stats, flag: bool)
 +    ensures
-+        final(other).limit == old(other).limit,
++        final(other).limit == old(other).limit, /* > auto-derived */
 +{
      tricky_callee((a, b), flag);
      other.count = 1;
@@ -19,7 +19,7 @@
 -fn caller_uses_parent_fact(c: &mut Ctx) {
 +fn caller_uses_parent_fact(c: &mut Ctx)
 +    ensures
-+        final(c).stats == old(c).stats,
++        final(c).stats == old(c).stats, /* > auto-derived */
 +{
      parent_fact_callee(c);
  }
@@ -31,7 +31,7 @@
 -fn caller_of_uneditable(c: &mut Ctx) {
 +fn caller_of_uneditable(c: &mut Ctx)
 +    ensures
-+        final(c).dirty == old(c).dirty,
++        final(c).dirty == old(c).dirty, /* > auto-derived */
 +{
      uneditable_destructured((&mut c.stats, false));
  }
@@ -39,7 +39,7 @@
 -fn client_ok(c: &mut Ctx) {
 +fn client_ok(c: &mut Ctx)
 +    ensures
-+        final(c).stats == old(c).stats,
++        final(c).stats == old(c).stats, /* > auto-derived */
 +{
      let lim = c.stats.limit;
      caller_uses_parent_fact(c);

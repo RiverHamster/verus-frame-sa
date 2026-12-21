@@ -12,12 +12,13 @@ if [[ ! -x "$DRIVER" || ! -x "$ANALYZER" ]]; then
   "$ROOT/frame-inference/scripts/build.sh"
 fi
 
-TMP_OUT="$(mktemp -d)"
-trap 'rm -rf "$TMP_OUT"' EXIT
+OUT_DIR="${FRAME_DEMO_OUT:-$ROOT/frame-inference/demo-output}"
+mkdir -p "$OUT_DIR"
 
 echo "Analyzer:    $ANALYZER"
 echo "Verifier:    $STOCK_VERUS"
 echo "Z3:          $Z3_BIN"
+echo "Output dir:  $OUT_DIR"
 echo
 
 for example in "$ROOT"/frame-inference/examples/0*.rs; do
@@ -30,9 +31,12 @@ for example in "$ROOT"/frame-inference/examples/0*.rs; do
     --verus "$STOCK_VERUS" \
     --z3 "$Z3_BIN" \
     --max-rounds 8 \
-    --out "$TMP_OUT/${name}_annotated.rs" \
-    --diff "$TMP_OUT/${name}.diff" \
-    --report "$TMP_OUT/${name}.json"
+    --out "$OUT_DIR/${name}_annotated.rs" \
+    --diff "$OUT_DIR/${name}.diff" \
+    --report "$OUT_DIR/${name}.json"
   echo "--- Diff ($name) ---"
-  cat "$TMP_OUT/${name}.diff"
+  cat "$OUT_DIR/${name}.diff"
 done
+
+echo
+echo "Annotated sources, diffs, and JSON reports saved in: $OUT_DIR"

@@ -7,7 +7,7 @@
 -fn tick(h: Handle<'_>) {
 +fn tick(h: Handle<'_>)
 +    ensures
-+        final(h.pair.0).limit == old(h.pair.0).limit,
++        final(h.pair.0).limit == old(h.pair.0).limit, /* > auto-derived */
 +{
      h.pair.0.count = 1;
  }
@@ -15,8 +15,8 @@
 -fn relay(c: &mut Ctx) {
 +fn relay(c: &mut Ctx)
 +    ensures
-+        final(c).dirty == old(c).dirty,
-+        final(c).stats.limit == old(c).stats.limit,
++        final(c).dirty == old(c).dirty, /* > auto-derived */
++        final(c).stats.limit == old(c).stats.limit, /* > auto-derived */
 +{
      tick(Handle { pair: (&mut c.stats, false) });
  }
@@ -24,8 +24,8 @@
 -fn outer(c: &mut Ctx) {
 +fn outer(c: &mut Ctx)
 +    ensures
-+        final(c).dirty == old(c).dirty,
-+        final(c).stats.limit == old(c).stats.limit,
++        final(c).dirty == old(c).dirty, /* > auto-derived */
++        final(c).stats.limit == old(c).stats.limit, /* > auto-derived */
 +{
      relay(c);
  }
@@ -33,8 +33,8 @@
 -fn client(c: &mut Ctx) {
 +fn client(c: &mut Ctx)
 +    ensures
-+        final(c).dirty == old(c).dirty,
-+        final(c).stats.limit == old(c).stats.limit,
++        final(c).dirty == old(c).dirty, /* > auto-derived */
++        final(c).stats.limit == old(c).stats.limit, /* > auto-derived */
 +{
      let n = c.stats.limit;
      outer(c);
@@ -44,9 +44,9 @@
 -fn pattern(c: &mut Ctx, other: &mut Stats, b: bool) {
 +fn pattern(c: &mut Ctx, other: &mut Stats, b: bool)
 +    ensures
-+        final(c).dirty == old(c).dirty,
-+        final(c).stats.limit == old(c).stats.limit,
-+        final(other).count == old(other).count,
++        final(c).dirty == old(c).dirty, /* > auto-derived */
++        final(c).stats.limit == old(c).stats.limit, /* > auto-derived */
++        final(other).count == old(other).count, /* > auto-derived */
 +{
      let bundle = {
          let h = Handle { pair: (&mut c.stats, b) };

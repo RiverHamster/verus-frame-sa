@@ -488,6 +488,33 @@ fn run(cli: Cli) -> Result<bool, String> {
         );
         if !driver_report.uneditable_proposals.is_empty() {
             println!("Uneditable:   {} proposal(s) skipped", driver_report.uneditable_proposals.len());
+            for u in &driver_report.uneditable_proposals {
+                println!("  - {} (round {}): {}", u.fun_path, u.round, u.reason);
+            }
+        }
+        let rejected: Vec<_> =
+            driver_report.final_functions.iter().filter(|f| f.status == "rejected").collect();
+        if !rejected.is_empty() {
+            println!("Rejected ({}):", rejected.len());
+            for f in rejected {
+                println!(
+                    "  - {}: {}",
+                    f.item_name,
+                    f.reason.as_deref().unwrap_or("ineligible")
+                );
+            }
+        }
+        let skipped: Vec<_> =
+            driver_report.final_functions.iter().filter(|f| f.status == "skipped").collect();
+        if !skipped.is_empty() {
+            println!("Skipped ({}):", skipped.len());
+            for f in skipped {
+                println!(
+                    "  - {}: {}",
+                    f.item_name,
+                    f.reason.as_deref().unwrap_or("skipped")
+                );
+            }
         }
     }
 

@@ -39,6 +39,8 @@ This downloads Z3 into `source/z3` if absent, builds `rust_verify` + `verus` (an
 ./frame-inference/scripts/demo.sh
 ```
 
+Edited source files (with `/* > auto-derived */` marking each derived postcondition), diffs, and JSON reports are written to the git-ignored directory `frame-inference/demo-output/` (override via `FRAME_DEMO_OUT`).
+
 To independently verify annotated copies with a separate **stock** Verus binary built from `c2ee7483d`:
 
 ```sh

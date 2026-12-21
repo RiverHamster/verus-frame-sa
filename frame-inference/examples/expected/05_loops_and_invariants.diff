@@ -7,9 +7,9 @@
 -fn bump_left_count(c: &mut Ctx) {
 +fn bump_left_count(c: &mut Ctx)
 +    ensures
-+        final(c).dirty == old(c).dirty,
-+        final(c).left.limit == old(c).left.limit,
-+        final(c).right == old(c).right,
++        final(c).dirty == old(c).dirty, /* > auto-derived */
++        final(c).left.limit == old(c).left.limit, /* > auto-derived */
++        final(c).right == old(c).right, /* > auto-derived */
 +{
      c.left.count = 1;
  }
@@ -17,9 +17,9 @@
 -fn loop_direct_field(c: &mut Ctx, n: u32) {
 +fn loop_direct_field(c: &mut Ctx, n: u32)
 +    ensures
-+        final(c).dirty == old(c).dirty,
-+        final(c).left.limit == old(c).left.limit,
-+        final(c).right == old(c).right,
++        final(c).dirty == old(c).dirty, /* > auto-derived */
++        final(c).left.limit == old(c).left.limit, /* > auto-derived */
++        final(c).right == old(c).right, /* > auto-derived */
 +{
      let mut i: u32 = 0;
      while i < n
@@ -31,9 +31,9 @@
 -fn loop_call_with_invariant(c: &mut Ctx, n: u32) {
 +fn loop_call_with_invariant(c: &mut Ctx, n: u32)
 +    ensures
-+        final(c).dirty == old(c).dirty,
-+        final(c).left.limit == old(c).left.limit,
-+        final(c).right == old(c).right,
++        final(c).dirty == old(c).dirty, /* > auto-derived */
++        final(c).left.limit == old(c).left.limit, /* > auto-derived */
++        final(c).right == old(c).right, /* > auto-derived */
 +{
      let mut i: u32 = 0;
      while i < n
@@ -45,9 +45,9 @@
 -fn client(c: &mut Ctx, n: u32) {
 +fn client(c: &mut Ctx, n: u32)
 +    ensures
-+        final(c).dirty == old(c).dirty,
-+        final(c).left.limit == old(c).left.limit,
-+        final(c).right == old(c).right,
++        final(c).dirty == old(c).dirty, /* > auto-derived */
++        final(c).left.limit == old(c).left.limit, /* > auto-derived */
++        final(c).right == old(c).right, /* > auto-derived */
 +{
      let lim = c.left.limit;
      loop_direct_field(c, n);

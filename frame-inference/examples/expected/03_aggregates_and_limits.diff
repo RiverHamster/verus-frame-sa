@@ -7,8 +7,8 @@
 -fn nested_tuple_write(t: &mut ((u32, u32), u32)) {
 +fn nested_tuple_write(t: &mut ((u32, u32), u32))
 +    ensures
-+        final(t).0.1 == old(t).0.1,
-+        final(t).1 == old(t).1,
++        final(t).0.1 == old(t).0.1, /* > auto-derived */
++        final(t).1 == old(t).1, /* > auto-derived */
 +{
      t.0.0 = 1;
  }
@@ -16,8 +16,8 @@
 -fn box_field_write(c: &mut BoxCtx) {
 +fn box_field_write(c: &mut BoxCtx)
 +    ensures
-+        final(c).boxed.limit == old(c).boxed.limit,
-+        final(c).flag == old(c).flag,
++        final(c).boxed.limit == old(c).boxed.limit, /* > auto-derived */
++        final(c).flag == old(c).flag, /* > auto-derived */
 +{
      c.boxed.count = 1;
  }
@@ -26,7 +26,7 @@
      requires
          i < 4,
 +    ensures
-+        final(c).limit == old(c).limit,
++        final(c).limit == old(c).limit, /* > auto-derived */
  {
      c.arr[i] = 7;
  }
@@ -34,7 +34,7 @@
 -fn vec_push_preserves_sibling(c: &mut VecCtx) {
 +fn vec_push_preserves_sibling(c: &mut VecCtx)
 +    ensures
-+        final(c).limit == old(c).limit,
++        final(c).limit == old(c).limit, /* > auto-derived */
 +{
      c.items.push(1);
  }
@@ -42,7 +42,7 @@
 -fn recursive_update_val(n: &mut Node) {
 +fn recursive_update_val(n: &mut Node)
 +    ensures
-+        final(n).next == old(n).next,
++        final(n).next == old(n).next, /* > auto-derived */
 +{
      n.val = 5;
  }
@@ -50,7 +50,7 @@
 -fn recursive_update_next(n: &mut Node) {
 +fn recursive_update_next(n: &mut Node)
 +    ensures
-+        final(n).val == old(n).val,
++        final(n).val == old(n).val, /* > auto-derived */
 +{
      if let Some(child) = &mut n.next {
          child.val = 5;
@@ -60,7 +60,7 @@
 -fn enum_match_preserves_sibling(c: &mut EnumCtx) {
 +fn enum_match_preserves_sibling(c: &mut EnumCtx)
 +    ensures
-+        final(c).limit == old(c).limit,
++        final(c).limit == old(c).limit, /* > auto-derived */
 +{
      match &mut c.tag {
          ModeTag::Count(x) => {
@@ -72,7 +72,7 @@
 -fn cell_omitted_sibling_preserved(c: &mut CellCtx) {
 +fn cell_omitted_sibling_preserved(c: &mut CellCtx)
 +    ensures
-+        final(c).limit == old(c).limit,
++        final(c).limit == old(c).limit, /* > auto-derived */
 +{
      c.count = 1;
  }
@@ -80,8 +80,8 @@
 -fn loop_direct_field_write(c: &mut BoxCtx, n: u32) {
 +fn loop_direct_field_write(c: &mut BoxCtx, n: u32)
 +    ensures
-+        final(c).boxed.limit == old(c).boxed.limit,
-+        final(c).flag == old(c).flag,
++        final(c).boxed.limit == old(c).boxed.limit, /* > auto-derived */
++        final(c).flag == old(c).flag, /* > auto-derived */
 +{
      let mut i: u32 = 0;
      while i < n
@@ -93,12 +93,12 @@
 -fn caller_checks(t: &mut ((u32, u32), u32), a: &mut ArrCtx, n: &mut Node, b: &mut BoxCtx) {
 +fn caller_checks(t: &mut ((u32, u32), u32), a: &mut ArrCtx, n: &mut Node, b: &mut BoxCtx)
 +    ensures
-+        final(t).0.1 == old(t).0.1,
-+        final(t).1 == old(t).1,
-+        final(a).limit == old(a).limit,
-+        final(n).val == old(n).val,
-+        final(b).boxed.limit == old(b).boxed.limit,
-+        final(b).flag == old(b).flag,
++        final(t).0.1 == old(t).0.1, /* > auto-derived */
++        final(t).1 == old(t).1, /* > auto-derived */
++        final(a).limit == old(a).limit, /* > auto-derived */
++        final(n).val == old(n).val, /* > auto-derived */
++        final(b).boxed.limit == old(b).boxed.limit, /* > auto-derived */
++        final(b).flag == old(b).flag, /* > auto-derived */
 +{
      let t01 = t.0.1;
      let t1 = t.1;
