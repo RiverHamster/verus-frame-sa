@@ -9,3 +9,5 @@
 source/vstd/Cargo.lock
 /frame-inference/driver/target
 /frame-inference/demo-output
+/report/_book
+/report/.quarto

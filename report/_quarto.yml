@@ -1,0 +1,22 @@
+project:
+  type: book
+  output-dir: _book
+
+book:
+  title: "Verus Frame Postcondition Inference"
+  site-url: "https://riverhamster.github.io/verus-frame-sa/"
+  repo-url: "https://github.com/RiverHamster/verus-frame-sa"
+  repo-branch: sa-lab
+  repo-subdir: report
+  chapters:
+    - index.qmd
+    # Add future chapters here, one .qmd file per page:
+    # - background.qmd
+    # - design.qmd
+    # - implementation.qmd
+    # - evaluation.qmd
+
+format:
+  html:
+    theme: cosmo
+    toc: true

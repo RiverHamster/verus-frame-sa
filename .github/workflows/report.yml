@@ -1,0 +1,48 @@
+name: report
+
+on:
+  push:
+    branches: [sa-lab, main]
+    paths:
+      - "report/**"
+      - ".github/workflows/report.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages-report"
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.repository == 'RiverHamster/verus-frame-sa'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: checkout
+        uses: actions/checkout@v6
+
+      - name: setup quarto
+        uses: quarto-dev/quarto-actions/setup@v2
+
+      - name: render quarto book
+        run: quarto render report
+
+      - name: upload artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: ./report/_book
+
+  deploy:
+    needs: build
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: deploy to github pages
+        id: deployment
+        uses: actions/deploy-pages@v5
