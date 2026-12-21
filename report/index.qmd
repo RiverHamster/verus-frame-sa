@@ -1,3 +1,132 @@
-# 软件分析技术自选项目：Verus 函数 frame condition 自动推导
+# 文档首页 {.unnumbered}
 
-<!-- Draft your report introduction here. -->
+本页面是项目文档中唯一由人类编写的部分，其他页面是 agent 龙语，不保证人类可读性，仅供参考。
+
+## 背景和动机
+Verus [@lattuada2023verus] 是一个基于 Rust 的线性类型系统，前后条件和 SMT 求解器来编写带形式化验证的程序的编程语言。
+
+在 Rust 和 Verus 编程中，我们经常定义 `&mut` context，将其传入辅助函数中。
+对于辅助函数，我们必须定义 frame condition，以定义该函数保持 context 的性质。
+当 context 较大时，完整的 frame condition 容易使代码膨胀；如果 frame condition 定义不够完善，
+证明很容易失败。
+
+Verus 的循环和函数有一定的类似之处：循环需要手动定义循环不变式 (loop invariant)，
+而函数需要手动定义前条件 (precondition) 和后条件 (postcondition)。
+对于循环，Verus 提供了 `loop_isolation(false)` 选项，可以继承上下文中已经推导出的性质 [@verus-guide-while]。
+当循环体只改变了一部分变量时，Verus 会破坏 (havoc) 改变的变量，
+而 SMT Solver 仍能推出不涉及被破坏变量的性质仍满足，从而大幅简化了循环不变式。
+对于辅助函数，我们仍然必须通过函数后条件来定义函数不修改的值。
+
+## 功能概览
+
+利用本学期学习的软件分析技术，我用 agent 实现了一个简单的 frame condition 分析工具，
+分析了每个函数 `&mut` 参数中可能被写入的字段，并为其他字段添加 frame 后条件。
+
+本项目利用了以下课上的软件分析技术：
+
+- 简单版本的流敏感指针分析：可以分析指向**不包含 `&mut` 借用的变量**的 `&mut` 借用的可能指向位置；
+- 近似域敏感的分析：指针分析的指向集合包括输入参数的任何嵌套子域；对于递归类型，我们将形如
+  `&mut a.X.b.X` 的引用（其中 `X` 是路径上重复出现的域类型，`a`, `b` 可为空）创建直接视为修改整个 `a.X.b.X`；
+- 基于摘要的过程间分析：可利用函数已有的 frame 后条件，遇到函数调用时推导该调用不改变的部分。析完成后，自动将后条件写回源代码中。
+
+```{#lst-bg-example .rust lst-cap="一个虚构的例子，展示了过程间分析含 &mut 的参数的能力。"}
+struct Stats {
+    count: u32,
+    limit: u32,
+}
+
+struct Ctx {
+    stats: Stats,
+    dirty: bool,
+}
+
+struct Handle<'a> {
+    pair: (&'a mut Stats, bool),
+}
+
+fn tick(h: Handle<'_>)
+    ensures
+        final(h.pair.0).limit == old(h.pair.0).limit, /* > auto-derived */
+{
+    h.pair.0.count = 1;
+}
+
+fn relay(c: &mut Ctx)
+    ensures
+        final(c).dirty == old(c).dirty, /* > auto-derived */
+        final(c).stats.limit == old(c).stats.limit, /* > auto-derived */
+{
+    tick(Handle { pair: (&mut c.stats, false) });
+}
+```
+
+
+## 范围 {#sec-scope}
+
+### 分析对象
+Verus 的所有静态函数，暂不包括 trait 实现。对于部分函数，我们无法进行分析，从而不会添加任何后条件，
+包括但不限于：
+
+- 任何参数或中间变量含有对任何含 `&mut` 类型的借用，即含双重借用的函数；
+- 任何返回值含有 `&mut` 的函数；
+- 任何非静态函数，`external_body` 函数，`async` 函数，非 `exec` 函数。
+
+### 外部函数及不支持结构处理
+
+对于函数调用返回的 `&mut`，我们认为其可能指向任何内存区域，因此任何对该值的使用都将导致调用者无法推导出任何 frame。
+对于调用外部函数，我们只根据其后条件中形如 `final(x).a == old(x).a` 的项进行推导，
+认为函数会破坏其他域。
+
+## 实现
+本工具基于 Verus [2026-12-11 的 tag c2ee748](https://github.com/verus-lang/verus/tree/release/0.2026.12.13.c2ee748)
+的 VIR-AST [@verus-source-codemd] 进行分析，只针对单文件 crate。
+
+工具首先找出 crate 中的所有函数，检查函数是否包含不支持的功能。对于支持的函数，
+执行指针分析和 may-write 分析。随后，一个独立的程序将推导出的后条件写回源代码。多次重复执行该过程，
+以利用上一轮分析出的后条件实现过程间分析。具体实现细节见 [分析算法实现](analysis-impl.qmd) 与 [分析流程和 frame 写回实现](driver-impl.qmd)。
+
+## 限制
+存在部分函数无法导出任何 frame，如 @sec-scope 一节所示。
+
+由于过程间分析实现保守，对于未提供种子后条件的自递归函数，分析通常无法推出该 `&mut` 参数上的新 frame；
+对于递归数据类型，路径在类型第二次出现时会触发截断。
+
+此外，该工具并不形式化证明推出的 frame 后条件：存在部分可靠（sound）的后条件在当前版本的 Verus 中仍无法被 SMT 求解器自动验证（例如缺少循环不变式的循环调用，以及 or-pattern 中通配符丢弃 `&mut` 的情形），需要用户手动补充证明或调整写法。详细示例与原因分析见 [限制](limitations.qmd)。
+
+## 编译和测试
+所有 demo 程序位于 [`verus/frame-inference/examples`](https://github.com/RiverHamster/verus-frame-sa/tree/sa-lab/frame-inference/examples) 下。
+其中的 `expected` 目录包含所有 example 应当生成的 diff。
+运行 demo 脚本后，改写过的程序和中间文件存放于 `verus/frame-inference/examples/demo-output`
+目录下。
+
+在项目根目录下执行：
+
+```bash
+# 下载所需版本 Rust 工具链
+# 如果 rustup 版本旧，也可以尝试 rustup show，效果一样
+rustup toolchain install
+
+# 下载 Z3 并编译 Verus 和 frame-annotate
+frame-inference/scripts/build.sh
+
+# 测试所有 demo 程序
+frame-inference/scripts/demo.sh
+
+# 运行所有测试
+frame-inference/scripts/test-all.sh
+
+# 标记单个程序
+frame-inference/driver/target/release/frame-annotate \
+    frame-inference/examples/01_interprocedural_pipeline.rs \
+    --analyzer ./source/target-verus/release/verus \
+    --verus ./source/target-verus/release/verus \
+    --max-rounds 8 \
+    --out /tmp/annotated.rs \
+    --diff /tmp/annotated.diff \
+    --report /tmp/report.json
+```
+
+## 参考文献 {.unnumbered}
+
+::: {#refs}
+:::

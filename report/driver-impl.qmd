@@ -1,0 +1,89 @@
+# 分析流程和 frame 写回实现
+
+为了将静态分析与源码改写、独立验证彻底解耦，项目在 [`frame-inference/driver/`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/frame-inference/driver) 中实现了一个独立的 Rust 命令行工具 `frame-annotate`。它以多轮迭代方式调用修改版 Verus 收集 JSON 报告，利用 Verus 自带的 `verus_syn` 解析器在未展开的源码上做精确的字节级重写，并在收敛后交给**未修改的原版 Verus** 执行全文件独立验证。
+
+## Driver 目录结构
+
+| 文件路径 | 职责 |
+|---|---|
+| [`frame-inference/driver/Cargo.toml`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/frame-inference/driver/Cargo.toml) | 独立 Cargo 包，直接依赖仓库内 vendored `verus_syn`（`../../dependencies/syn`）及 `proc-macro2/span-locations` |
+| [`frame-inference/driver/src/main.rs`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/frame-inference/driver/src/main.rs) | CLI 入口、基线验证、多轮迭代收敛循环、独立 stock Verus 最终验证与统计输出 |
+| [`frame-inference/driver/src/schema.rs`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/frame-inference/driver/src/schema.rs) | 分析器报告（`AnalyzerReport`）反序列化结构与 driver 总结报告（`DriverReport`）序列化结构 |
+| [`frame-inference/driver/src/rewrite.rs`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/frame-inference/driver/src/rewrite.rs) | 基于 `verus_syn` 的函数 span 匹配、参数模式解析、条款排版插入、逆序补丁与 AST 等价性复查 |
+| [`frame-inference/driver/src/diff.rs`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/frame-inference/driver/src/diff.rs) | 纯 Rust LCS 统一格式 diff（unified diff）生成器 |
+
+## 多轮迭代流程（`main.rs`）
+
+[`main.rs`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/frame-inference/driver/src/main.rs) 中的 `run` 函数按以下阶段编排整个过程：
+
+```text
+原始输入 input.rs（始终只读，绝不原地覆盖）
+  │
+  ├─ [阶段 1] 可选基线检查：run_verus_verify(stock_verus, input.rs)
+  │           记录基线 verified / errors 数量（预期存在缺失证明导致的失败）
+  │
+  ├─ [阶段 2] 多轮推导与写回（round = 1..=max_rounds，默认 8 轮）：
+  │     1. 将当前源码 current_source 写入临时工作文件 work_rs
+  │     2. run_analyzer_round: 调用 patched verus --no-verify --infer-frames round_N.json work_rs
+  │        若退出码非 0 或 JSON 缺失/版本不匹配，立即 fail-closed 中止
+  │     3. rewrite::apply_round_edits: 将本轮 proposed_clauses 写回 current_source
+  │        无法安全编辑的候选记入 skipped_proposals，绝不进入下一轮
+  │     4. 若本轮新增条款数 == 0 -> 标记 Converged / NoEditsNeeded 并跳出循环
+  │     5. 若已达 max_rounds 仍有写入 -> 额外执行一次只读探测，区分“刚好收敛”与 BudgetExhausted
+  │
+  ├─ [阶段 3] 将最终 current_source 写出至 --out（即使后续验证失败也保留产物与 diff）
+  │
+  └─ [阶段 4] 独立全量验证：run_verus_verify(stock_verus, out_rs)
+              拒绝任何 --verify-function / --verify-only-module 过滤参数，
+              仅在退出码为 0 且解析到 `0 errors` 时判定 VerificationStatus::Verified
+```
+
+每轮前端只读取“本轮开始时已经写回源码”的 `ensures`，因此过程间信息每次沿调用边向上传播一层（例如 `tick -> relay -> outer -> client` 在 4 轮写回后第 5 轮探测收敛）。这种架构让**手写后条件与自动推导后条件完全共用同一套契约解析器**，并杜绝“未落盘、未验证的候选事实被调用者偷用”。
+
+此外，`run_verus_verify` 与 `run_analyzer_round` 会检查目标文件名是否包含 rustc 不接受的 crate 名字符（例如 `.annotated.rs` 中的点号），必要时自动附加净化后的 `--crate-name`，避免输出文件名影响编译。
+
+## 基于 Span 与 `verus_syn` 的源码写回（`rewrite.rs`）
+
+写回阶段的核心挑战是：**不能**通过 pretty-print 整文件来改写代码（那样会破坏用户注释、空行、格式和 `verus!` 宏布局），而必须在原始文本上执行精确的最小字节替换。
+
+### Span 桥接与精确函数定位
+
+定位过程在编译器 `SourceMap` 与 `verus_syn` 之间建立字节偏移对应关系：
+
+1. **编译器侧（[`frame_report.rs`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/source/rust_verify/src/frame_report.rs)）**：`resolve_span` 通过 `spans.from_air_span` 还原 `rustc_span::Span`，调用 `source_map.lookup_byte_offset` 得到函数签名在源文件中的精确 UTF-8 字节区间 `[byte_start, byte_end]`，同时记录 `from_expansion` 标志。
+2. **Driver 侧（[`rewrite.rs`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/frame-inference/driver/src/rewrite.rs)）**：`collect_editable_fns` 用 `verus_syn::parse_file` 解析当前源码，识别 `verus!` 宏调用并按 `VerusItems` 解析其内部所有 `Item::Fn`、嵌套 `Item::Mod` 与固有 `Item::Impl`（跳过 trait impl），同时构建 `LineIndex` 将 `proc_macro2::Span` 的 1-based 行号与 0-based Unicode 字符列号精确换算为 UTF-8 字节偏移（因此文件包含中文注释或其他多字节 Unicode 字符时偏移依然完全准确）。
+3. **唯一性校验**：在 `apply_round_edits` 中，每条分析记录必须同时满足：
+   - 属于当前目标文件（`paths_refer_to_same_file`）且 `!span.from_expansion`（跳过宏生成函数）；
+   - 在 `editable_fns` 中满足 `ef.name == func.item_name` 且函数标识符的字节区间 `ef.ident_bytes` 严格落在 VIR 签名 span `[byte_start, byte_end]` 之内；
+   - 匹配结果**必须唯一**（0 个或多个候选均视为不可编辑并记入 `UneditableProposal`）。
+
+### 参数模式解析与条款渲染
+
+拿到唯一的 `EditableFn` 后，`resolve_signature_slot` 与 `resolve_pat_slot` 将每条候选的 `(param_idx, slot_path)` 对应到源码签名 `sig.inputs[param_idx]` 中：
+
+- 若参数是 `self` 或普通标识符 `Pat::Ident`（如 `c: &mut Ctx`、`h: Handle<'_>`），按标准形式渲染为 `final(slot).ref == old(slot).ref`（或全值 `*final(slot) == *old(slot)`）。
+- 若参数是元组或结构体解构模式（如 `(a, _): (&mut Stats, bool)`、`Handle { pair: (s, _) }: Handle<'_>`），`resolve_pat_slot` 沿 `slot_path` 向下追踪 `Pat::Tuple`、`Pat::TupleStruct`、`Pat::Struct` 找到绑定的标识符 `a` / `s`；由于 Verus 禁止对解构得到的局部绑定写 `old(a)`（而是将裸 `a.limit` / `*a` 视为入口前状态），`render_clause_for_slot` 会渲染为 `final(a).limit == a.limit` 或 `*final(a) == *a`。
+- 若对应槽位被通配符 `_` 匹配或被 `..` 略去，则返回 `None`，将该条款安全跳过并记录到 `skipped_proposals`。
+
+每条渲染出的条款还会先用 `verus_syn::parse_str::<verus_syn::Expr>` 校验语法合法性，再进入排版规划。
+
+### `SignatureSpec` 顺序排版、注释保护与逆序打补丁
+
+`plan_fn_edit` 根据函数是否已有 `ensures` 分两种情形计算 `TextEdit { start, end, replacement }`，并在每条自动生成的子句行尾标注 `/* > auto-derived */`：
+
+- **已有 `ensures`**：定位最后一个子句的结束字节（以及可能存在的尾随逗号）。借助 `advance_past_same_line_comment` 跳过同一行末尾的空白、`// ...` 行注释或单行 `/* ... */` 块注释（包括上一轮写入的 `/* > auto-derived */`），在换行后按既有缩进追加新子句；若原末条子句缺少尾随逗号，则先补上 `,` 并完整保留其后的同行注释。
+- **尚无 `ensures`**：严格遵循 `verus_syn` 的 `SignatureSpec` 语法顺序——
+  `prover` -> `with` -> `atomic_spec` -> `requires` -> `recommends` -> **`ensures`** -> `default_ensures` -> `returns` -> `decreases` -> `invariants` -> `unwind` -> `{`——
+  由 `latest_before_ensures` 与 `earliest_after_ensures` 夹出合法插入窗口，自动检测同行注释与函数缩进，将新建的 `ensures` 块插在 `returns` / `decreases` / `{` 之前。
+
+生成本轮全部函数的 `TextEdit` 后，`apply_round_edits` 按字节起始位置排序并断言所有区间**互不重叠**，随后按**逆字节顺序**（`planned.iter().rev()`）依次执行 `String::replace_range`，保证前面的字节偏移不受后续插入长度的影响。
+
+### 重解析与 AST 等价性安全网
+
+文本替换完成后，`apply_round_edits` 绝不直接信任字符串拼接结果，而是立刻调用 `verify_ast_only_added_ensures` 对改写前后的两份源码分别重新用 `verus_syn` 解析，并验证三项不变量：
+
+1. 改写后文件（含全部 `verus!` 块）能无错解析，函数数量、顺序、所属模块/impl 身份完全一致；
+2. 逐函数检查：被编辑函数的 `ensures` 表达式列表严格等于 `[原有 ensures..., 本轮新增条款...]`，未被编辑函数的 `ensures` 完全不变；
+3. 调用 `strip_verus_ensures_from_file` 擦除所有函数的 `ensures` 后，整份文件的 token 流（`ToTokens`）与改写前**逐 token 完全一致**。
+
+只要上述任一检查失败，该轮批处理立即报错中止，确保源码改写绝不会意外破坏函数体、前置条件或用户原有断言。

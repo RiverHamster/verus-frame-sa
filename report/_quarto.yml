@@ -10,13 +10,15 @@ book:
   repo-subdir: report
   chapters:
     - index.qmd
-    # Add future chapters here, one .qmd file per page:
-    # - background.qmd
-    # - design.qmd
-    # - implementation.qmd
-    # - evaluation.qmd
+    - analysis-impl.qmd
+    - driver-impl.qmd
+    - limitations.qmd
+
+bibliography: references.bib
 
 format:
   html:
     theme: cosmo
     toc: true
+    code-line-numbers: true
+    lst-cap-location: bottom

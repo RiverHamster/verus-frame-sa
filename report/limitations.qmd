@@ -1,0 +1,198 @@
+# 限制
+
+本章总结当前实现的范围边界与已知限制，并给出经实测验证的代码示例：包括分析器主动拒绝或保守截断的情形、递归函数与递归数据类型的能力边界，以及推导结果本身可靠（sound）但当前版本 Verus（`c2ee748`）无法自动验证的两类典型场景。
+
+## 分析范围与保守拒绝规则
+
+为保证指针与 may-write 分析的可靠性与可预测性，分析器在收集候选之前对以下情形直接拒绝整个函数（即使同一函数还包含其他简单的 `&mut` 参数，也输出零条新条款）：
+
+- **双重或嵌套可变借用**：签名或函数体任何位置出现 `&mut U` 且 `U` 本身可能包含 `&mut`，包括 `&mut &mut T`、函数体局部的 `&mut Handle<'_>`、`&mut Option<&mut T>`，以及指向未知泛型参数 `T` 或未知不透明外部类型的 `&mut`。
+- **返回可变借用**：返回值（裸引用、元组、结构体等任意嵌套层）可能包含 `&mut` 的函数；以及**调用**此类函数的调用者（即使返回值被丢弃，也不依据生命周期猜测其指向来源）。
+- **不支持的指针槽容器与间接写槽**：将 `&mut` 存入枚举（如 `Option<&mut T>`）、原生联合体、数组（`[&mut T; N]`）或 `Box<&mut T>`，以及通过解引用或下标间接改写指针槽。
+- **函数形态限制**：仅分析单文件 crate 内有函数体的本地同步 `exec` 静态函数与固有 `impl` 方法；暂不支持 trait 方法声明/实现、`async` 函数与 `external_body` 函数（但 `external_body` 函数手写的 `ensures` 仍可被其调用者利用）。
+- **可见性与内部可变性省略**：
+  - Verus 要求 `pub fn` 的 `ensures` 在模块外也良构；若结构体含有私有字段（被 Verus 视为模块外不透明），分析器会尊重 `ensures` 可见性自动省略对这些字段的投影。
+  - 对于 `PCell`、`RwLock`、`Atomic*` 等内部可变性类型，指针/单元格身份相等并不意味着内部状态不变，因此分析器主动省略这些字段（同时保留其普通兄弟字段的 frame）并输出 `OmissionNote`。
+- **无法在签名中命名的通配符槽位**：虽然 driver 已经支持具名解构参数（如 `(a, _): (&mut Stats, bool)` 或 `Handle { pair: (s, _) }: Handle<'_>`，以 `final(a).limit == a.limit` 形式写回并沿调用链传播），但对于完全被 `_` 或 `..` 丢弃的 `&mut` 槽位（例如 `fn f((_, _): (&mut Stats, bool))`），源码签名中不存在可引用名称，只能作为 `UneditableProposal` 跳过且不向调用者泄露。
+
+## 递归分析的能力与限制
+
+### 递归函数
+
+由于过程间分析严格基于“已被写入 `ensures` 的契约”而非函数体内部摘要，对于重复传入相同 `&mut` 参数的自递归函数：
+
+- **限制**：在没有任何已有后条件时，递归调用点看不到任何可保留字段，分析器只能保守认为递归调用会修改该 `&mut` 参数的全部字段，因此无法从零推出新的 frame。
+- **能力**：
+  1. 若用户手动为递归函数写下种子后条件（如 `ensures final(c).stats.limit == old(c).stats.limit`），分析器可识别该契约并在后续轮次向调用者继续传播；
+  2. 若递归辅助函数只借用某个子域（如 `&mut c.stats`），调用它的外层函数仍能自动保留与之不相交的兄弟域（如 `c.dirty`）。
+
+```{#lst-rec-fn .rust lst-cap="递归函数分析的限制与能力：无种子自递归无法推出 frame，但显式种子可向调用者传播，子域递归仍保留兄弟域（实测通过 stock Verus 验证）。"}
+struct Stats {
+    count: u32,
+    limit: u32,
+}
+
+struct Ctx {
+    stats: Stats,
+    dirty: bool,
+}
+
+// 限制：无种子后条件的自递归将整个 c 视为被修改，无法推出任何 frame
+fn countdown_unseeded(c: &mut Ctx, n: u32)
+    decreases n,
+{
+    if n > 0 {
+        c.stats.count = n;
+        countdown_unseeded(c, n - 1);
+    }
+}
+
+// 能力 1：手动给出种子后条件后，可被过程间分析识别并传播给调用者
+fn countdown_seeded(c: &mut Ctx, n: u32)
+    ensures
+        final(c).stats.limit == old(c).stats.limit,
+    decreases n,
+{
+    if n > 0 {
+        c.stats.count = n;
+        countdown_seeded(c, n - 1);
+    }
+}
+
+fn caller_of_seeded(c: &mut Ctx, n: u32)
+    ensures
+        final(c).stats.limit == old(c).stats.limit, /* > auto-derived */
+{
+    countdown_seeded(c, n);
+}
+
+// 能力 2：递归辅助函数仅修改子域 &mut c.stats，外层仍能保留兄弟域 c.dirty
+fn countdown_sub(s: &mut Stats, n: u32)
+    decreases n,
+{
+    if n > 0 {
+        s.count = n;
+        countdown_sub(s, n - 1);
+    }
+}
+
+fn wrap_recursive_sub(c: &mut Ctx, n: u32)
+    ensures
+        final(c).dirty == old(c).dirty, /* > auto-derived */
+{
+    countdown_sub(&mut c.stats, n);
+}
+```
+
+### 递归数据类型
+
+对于拥有所有权的递归数据类型（不含嵌套 `&mut`），分析允许其参与推导，并在路径上同一递归命名类型**第二次出现**时执行有限路径截断：
+
+- **能力**：修改根节点的普通兄弟域（`n.val`）可以保留整个递归子域（`final(n).next == old(n).next`）；仅做只读遍历可以保留整个节点（`*final(n) == *old(n)`）；修改递归子域内部仍能保留根节点兄弟域 `n.val`。
+- **限制**：一旦在递归截断点或其更深层创建了 `&mut` 借用，即便该借用后续从未发生写入，分析也会立即将该截断子节点（`n.next`）整体标记为 `Full`，无法保留递归子结构中更深层的未修改字段。
+
+```{#lst-rec-type .rust lst-cap="递归数据类型分析的能力与截断限制：兄弟域与只读遍历均可保留，但截断点上的未使用 &mut 借用也会使整个子树失效（实测通过 stock Verus 验证）。"}
+struct Node {
+    val: u32,
+    next: Option<Box<Node>>,
+}
+
+fn node_write_val(n: &mut Node)
+    ensures
+        final(n).next == old(n).next, /* > auto-derived */
+{
+    n.val = 1;
+}
+
+// 限制：在递归截断点创建 &mut 借用，即使未使用也会将整个 n.next 标记为已修改
+fn node_unused_cutoff_borrow(n: &mut Node)
+    ensures
+        final(n).val == old(n).val, /* > auto-derived */
+{
+    if let Some(child) = &mut n.next {
+        let _unused: &mut Box<Node> = child;
+    }
+}
+
+// 能力：只读访问不触发截断写入，可保留整个节点
+fn node_read_only(n: &mut Node) -> u32
+    ensures
+        *final(n) == *old(n), /* > auto-derived */
+{
+    match &n.next {
+        Some(child) => child.val,
+        None => 0,
+    }
+}
+```
+
+## 当前 Verus 无法自动验证的可靠后条件
+
+本工具负责基于程序分析推导候选 frame，并不在内部生成辅助证明；最终正确性由未修改的原版 Verus（`c2ee748`）独立检验。在我们的实测中，绝大多数直链、分支、结构体/元组、`Box`、`Vec`、数组与模式匹配场景均可直接通过 Z3 验证，但以下两类场景虽然推导出的后条件在语义上完全可靠，当前 Verus 仍会报错（driver 会如实报告 `verification_status: failed` 并保留 diff 与诊断信息）。
+
+### 循环内传入整个 `&mut` 参数（或子借用/重绑定）且缺少循环不变式
+
+当循环体仅做直接字段写入（例如 `c.left.count = i;`）时，Verus 的 `sst_vars.rs` 能够精确追踪子位置，只 havoc `c.left.count`，因此推导出的后条件无需循环不变式即可通过验证。
+然而，当循环体将整个 `c` 传给辅助函数 `bump_left(c)`（或创建局部子借用 `let s = &mut c.left; s.count = i;`，或在循环中重绑定 `&mut` 指针）时，Verus 会在循环头保守 havoc 整个被借用的对象。尽管 `bump_left` 已经拥有完整的 frame 后条件，求解器在循环出口处仍丢失 `c` 与 `old(c)` 的等式关系，导致验证失败（见 @lst-unverifiable-loop）。
+
+```{#lst-unverifiable-loop .rust lst-cap="循环内调用辅助函数：推导出的后条件可靠，但当前 Verus 因循环头 havoc 整个 c 而报错，需要手动补充循环不变式。"}
+struct Ctx2 {
+    left: Stats,
+    right: Stats,
+    dirty: bool,
+}
+
+fn bump_left(c: &mut Ctx2)
+    ensures
+        final(c).dirty == old(c).dirty, /* > auto-derived */
+        final(c).left.limit == old(c).left.limit, /* > auto-derived */
+        final(c).right == old(c).right, /* > auto-derived */
+{
+    c.left.count = 1;
+}
+
+// Verus 报错：postcondition not satisfied（未提供循环不变式时，循环头会 havoc 整个 c）
+fn loop_call_no_inv(c: &mut Ctx2, n: u32)
+    ensures
+        final(c).dirty == old(c).dirty, /* > auto-derived */
+        final(c).left.limit == old(c).left.limit, /* > auto-derived */
+        final(c).right == old(c).right, /* > auto-derived */
+{
+    let mut i: u32 = 0;
+    while i < n
+        decreases n - i,
+    {
+        bump_left(c);
+        i = i + 1;
+    }
+}
+```
+
+**改进方向**：手动补充 `invariant c.dirty == old(c).dirty, c.left.limit == old(c).left.limit, c.right == old(c).right` 后即可通过原版 Verus 验证（见仓库示例 `frame-inference/examples/05_loops_and_invariants.rs`）。未来可在循环不动点分析的同时，为循环体中存在借用或调用的保留字段自动合成上述循环不变式；而对于跨迭代重绑定的 `&mut` 局部指针，由于涉及预言（prophecy）不变式，自动生成仍较为脆弱。
+
+### Or-pattern 中通配符 `_` 丢弃 `&mut` 借用
+
+在 @lst-unverifiable-or 中，无论 `flag` 为真或假，匹配分支都只修改 `x.count`，因此 `c.dirty`、`c.left.limit` 与 `c.right.limit` 均保持不变。然而检查原版 Verus 的 `--log vir` 输出可以发现：Verus 上游的 `resolution_inference.rs` 在处理 `PatternX::Or` 时只为绑定变量 `x` 插入了 `assume(has_resolved(x))`，遗漏了每个子模式中被通配符 `_` 匹配的另一条 `&mut` 借用。缺少 `has_resolved` 假设后，Z3 无法约束未被选中那一侧的 `final(...)` 值，最终导致 `left.limit` 和 `right.limit` 验证失败。
+
+```{#lst-unverifiable-or .rust lst-cap="Or-pattern 通配符丢弃 &mut：推导出的后条件可靠，但当前 Verus 遗漏对通配符位置 &mut 的 has_resolved 假设而导致 left.limit / right.limit 验证失败。"}
+// Verus 报错：final(c).left.limit 与 final(c).right.limit 均无法通过验证
+fn or_pattern_wildcard(c: &mut Ctx2, flag: bool)
+    ensures
+        final(c).dirty == old(c).dirty, /* > auto-derived */
+        final(c).left.limit == old(c).left.limit, /* > auto-derived */
+        final(c).right.limit == old(c).right.limit, /* > auto-derived */
+{
+    match (flag, &mut c.left, &mut c.right) {
+        (true, x, _) | (false, _, x) => {
+            x.count = 1;
+        }
+    }
+}
+```
+
+**改进方向**：由于本项目坚持使用未修改的原版 Verus 检验输出，我们没有改动 `resolution_inference.rs`。在源码层面，只要将通配符改为显式绑定变量 `(true, x, y) | (false, y, x)` 或拆分为两条独立分支，Verus 就会为两条借用都生成 `has_resolved` 并自动通过验证；根本修复则需要在 Verus 上游完善 `PatternX::Or` 各分支的通配符解析。
+
+## 工程与性能折衷
+
+- **轮次开销**：虽然核心 VIR 分析本身只需约 6–10 ms，但每轮写回后重新调用 rustc/Verus 前端会产生约 330 ms/轮的进程启动与编译开销；若调用链深度超过 `--max-rounds`（默认 8），driver 会以 `BudgetExhausted` 停止并报告部分结果。
+- **单文件范围**：当前 driver 仅改写单个输入源文件，不支持跨文件或跨 crate 同步写回后条件。

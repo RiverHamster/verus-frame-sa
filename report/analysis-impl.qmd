@@ -1,0 +1,179 @@
+# 分析算法实现
+
+本章梳理 frame 后条件推导的核心静态分析实现：从 Verus 前端的接入点出发，沿着调用栈依次介绍类型资格检查、数据流抽象域（流敏感指针分析 + 域敏感 may-write 分析）、关键 VIR AST 节点的转移函数、循环不动点迭代、契约驱动的过程间调用处理，以及从修改树生成候选后条件并导出 JSON 报告的完整流程。
+
+## 新增与修改的文件总览
+
+分析部分刻意将“与 rustc 无关的纯 VIR 分析”和“依赖 rustc `SourceMap` 的 CLI/报告层”解耦：
+
+| 模块 | 文件路径 | 职责 |
+|---|---|---|
+| CLI 选项 | [`source/rust_verify/src/config.rs`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/source/rust_verify/src/config.rs) | 新增 `--infer-frames <FILE>` 参数（写入 `ArgsX.infer_frames`） |
+| 编译器挂钩 | [`source/rust_verify/src/verifier.rs`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/source/rust_verify/src/verifier.rs) | 在 `construct_vir_crate` 中触发分析，在 `finish_verus` 中写盘 |
+| 报告与 Span 解析 | [`source/rust_verify/src/frame_report.rs`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/source/rust_verify/src/frame_report.rs) | 将 VIR `Span` 解析为精确 UTF-8 字节区间并序列化 JSON 报告 |
+| 分析入口 | [`source/vir/src/frame_inference/mod.rs`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/source/vir/src/frame_inference/mod.rs) | 注册子模块、定义报告结构、按确定性顺序遍历 crate 内函数 |
+| 类型分类器 | [`source/vir/src/frame_inference/types.rs`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/source/vir/src/frame_inference/types.rs) | 实现 `contains_mut`、`forbidden`、递归类型判定、可见性与内部可变性检查 |
+| 修改树与路径截断 | [`source/vir/src/frame_inference/mod_tree.rs`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/source/vir/src/frame_inference/mod_tree.rs) | 实现前缀修改树 `ModNode`、递归截断 `normalize_referent_path` 与候选提取 |
+| 契约识别与补集应用 | [`source/vir/src/frame_inference/contracts.rs`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/source/vir/src/frame_inference/contracts.rs) | 解析被调函数 `ensure.0` 中的 frame 事实并在调用点将未约束补集标记为 `Full` |
+| 核心数据流引擎 | [`source/vir/src/frame_inference/analysis.rs`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/source/vir/src/frame_inference/analysis.rs) | 资格审查、根槽枚举、结构化前向数据流求值与循环不动点计算 |
+
+## 调用栈：从 Verus 前端到分析结果
+
+当使用 `verus --no-verify --infer-frames report.json input.rs` 运行时，控制流沿以下调用栈进入并离开分析器：
+
+```text
+VerifierCallbacksEraseMacro::after_expansion (verifier.rs)
+ └─ Verifier::construct_vir_crate (verifier.rs)
+     ├─ query.get_exportable_crate()        // 已完成类型检查、WF 检查与 mode 检查
+     └─ frame_report::run_frame_inference   // 仅在 --infer-frames 开启时触发
+         └─ vir::frame_inference::analyze_crate (mod.rs)
+             ├─ TypeClassifier::new(datatypes)
+             └─ 对 local_crate.functions 中每个函数调用 analyze_function (analysis.rs):
+                 ├─ 1. 范围过滤（exec / 静态函数 / 非 async / 有函数体）
+                 ├─ 2. check_function_eligibility (签名 + 全函数体扫描)
+                 ├─ 3. enumerate_roots (枚举所有输入 &mut 叶子槽)
+                 ├─ 4. EvalCtx::eval_expr (流敏感指针 + may-write 前向求值)
+                 ├─ 5. extract_contract_frames (读取已有 ensures 用于去重)
+                 └─ 6. collect_preserved_paths (从 ModNode 生成最大未修改子树)
+     └─ 暂存 pending_frame_report
+ ├─ trait 冲突检查、mir_borrowck 借用检查、drop 检查
+ └─ VerifierCallbacksEraseMacro::finish_verus (verifier.rs)
+     └─ frame_report::write_frame_report    // 仅在前端全部检查通过后写出 JSON
+```
+
+之所以选择在 `query.get_exportable_crate()` 之后、`get_merged_crate()` 之前接入，有两个关键原因：
+
+1. 此时 `vir::modes::check_function` 已经消解了隐式重借用（`ExprX::ImplicitReborrowOrSpecRead` 已被替换为 `BorrowMut` / `TwoPhaseBorrowMut` 或 spec 读取），而 `ast_simplify` 与 `resolution_inference` 尚未改写 `Match` 模式和插入 `EvalAndResolve` 包装节点，AST 保留了完整的源码结构与模式信息。
+2. 报告文件延迟到 `finish_verus`（即借用检查与 drop 检查完成之后）才写入，并配合 `--no-verify` 跳过 SMT 验证，既能确保不因原有证明失败而阻断推导，又能保证存在类型或借用错误时 fail-closed 不产出脏报告。
+
+## 资格检查与类型查询
+
+在收集任何候选之前，`analyze_function` 先通过 `check_function_eligibility` 对整个函数执行“全有或全无”的拒绝规则；一旦触发任意拒绝条件，整个函数立即标记为 `Rejected` 并输出零条新后条件。
+
+[`types.rs`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/source/vir/src/frame_inference/types.rs) 中的 `TypeClassifier` 基于 `query.get_datatypes_map()` 实现了两个严格区分的环安全（cycle-safe）类型查询：
+
+- `contains_mut(T) -> ContainsMut`（`No | Yes | Unknown`）：对实例化后的类型图执行有界 BFS 可达性搜索（遍历所有枚举变体与泛型实参，并按结构化 `TypKey` 记忆化）。递归拥有型数据结构（如 `Node { val: u32, next: Option<Box<Node>> }`）的回边不会误判为含 `&mut`，而泛型参数 `TypParam`、未知外部不透明类型、闭包类型等则保守返回 `Unknown`。
+- `forbidden(T) -> Option<String>`：在 `T` 可达的所有类型节点中搜索是否存在 `&mut U` 满足 `contains_mut(U) != No`。这一检查与路径截断完全独立，可捕获函数参数或函数体内部任何深度的 `&mut &mut T`、`&mut Handle<'_>`、`&mut Option<&mut T>`。
+
+`check_function_eligibility` 依次检查：
+
+1. 返回类型（`outer_ret` 与 `inner_ret`）不得满足 `contains_mut`。
+2. 所有参数以及函数体中非 spec/proof 区域内的每个 `Expr`、`Place`、`Pattern` 与 `PatternBinding` 类型均不得触发 `forbidden`。
+3. 函数体内任何可执行 `ExprX::Call` 的返回值均不得满足 `contains_mut`（即使结果被丢弃，也不从生命周期猜测其来源）。
+4. 不允许构造将 `&mut` 存入枚举、联合体、数组字面量或 `Box` 等非支持容器的表达式。
+
+随后 `enumerate_roots` 遍历每个 `Mode::Exec` 参数，递归展开单变体透明结构体和元组（**不**解包 `Box`），将每个 `&mut` 叶子登记为一个稳定的原始根 `RootId { param_idx, slot_path }`。
+
+## 数据流分析设计：流敏感指针分析 + 域敏感 May-Write
+
+核心引擎在 [`analysis.rs`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/source/vir/src/frame_inference/analysis.rs) 中实现，将指针指向分析与 may-write 集合收集耦合在同一次结构化前向求值中。
+
+### 抽象状态与值表示
+
+```rust
+// analysis.rs 中的核心抽象域（简化展示）
+pub enum Target {
+    Root { root: RootId, path: Vec<FieldStep>, collapsed: bool },
+    Local,   // 函数内部栈局部变量，与所有输入根互不相交
+    Unknown, // 未知来源；永不当作空集，写入 Unknown 会使全部输入根失效
+}
+
+pub struct SlotMap {
+    // 相对字段/元组路径 -> 指向目标集合（裸 `&mut` 使用空路径 `[]`）
+    pub slots: BTreeMap<Vec<FieldStep>, TargetSet>,
+}
+
+struct FlowState {
+    env: BTreeMap<VarIdent, SlotMap>, // 当前作用域各指针槽的指向关系
+    mods: BTreeMap<RootId, ModNode>,  // 每个原始输入根累积的 may-write 修改树
+}
+
+struct EvalOutcome {
+    normal: Option<(FlowState, SlotMap)>,        // 顺序落空状态及表达式值
+    returned: Option<FlowState>,                 // `return` 出口汇合状态
+    breaks: BTreeMap<usize, (FlowState, SlotMap)>, // 按循环 Label.id 分类的 `break` 状态与返回值
+    continues: BTreeMap<usize, FlowState>,       // 按循环 Label.id 分类的 `continue` 状态
+}
+```
+
+这套设计有两个关键性质：
+
+1. **按分量保留聚合值指向（`SlotMap`）**：像 `let bundle = { let h = Handle { pair: (&mut c.stats, b) }; (h, other) };` 这样的表达式会返回 `{ [.0, .pair, .0] => {c.stats}, [.1] => {other} }`。在 `if`、`match` 或 `break` 处按字段路径逐分量合并（例如 `if b { (a, c) } else { (d, c) }` 合并后 `.0` 指向 `{a, d}` 而 `.1` 仍精确指向 `{c}`），且在 `Block` 退出前先导出尾表达式的 `SlotMap`，再清理块内局部变量，不会丢失指向信息。
+2. **强更新（strong update）与单调累积修改树分离**：对明确直接指针槽赋值（如 `r = &mut c.right` 或 `pair = (pair.1, pair.0)`）会先完整求值右侧表达式，再用 `SlotMap::replace_prefix` **替换** `env` 中对应前缀的指向集合；与此同时，`mods` 中先前已经记录的写入（如 `c.left.count`）永不被抹除。间接修改指针槽则直接拒绝该函数。
+
+### 前缀修改树与有限路径截断
+
+[`mod_tree.rs`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/source/vir/src/frame_inference/mod_tree.rs) 为每个原始根维护一棵 `ModNode` 树，节点状态构成三层有限格 `Clean < Partial { children } < Full { witnesses }`：
+
+- `ModNode::mark_full` 实现**前缀吸收**：标记祖先为 `Full` 会覆盖全部子节点；祖先已为 `Full` 时子路径写入直接被吸收。
+- `ModNode::merge_from` 实现**与顺序无关的逐点合并**，`Full` 支配 `Partial` 与 `Clean`。
+- **数组与切片折叠**：`PlaceX::Index` 求值下标副作用后，将目标折叠至包含它的数组路径并标记 `collapsed = true`；对该元素的写入或可变借用直接标记整个数组为 `Full`，同时保留数组之外的兄弟字段。
+- **递归命名类型截断**：`TypeClassifier::new` 预先通过 `compute_recursive_datatypes` 找出类型依赖图中处于环上的命名类型集合。`normalize_referent_path` 沿路径追踪已出现的递归命名类型：当同一递归命名类型**第二次出现**时立即在该子节点处截断并返回 `hit_cutoff = true`。由于只追踪命名类型（不按 `Dt::Tuple(n)` 计数），像 `((u32, u32), u32)` 这样的嵌套元组不会被误截断；而对截断点或其更深处的写入或 `&mut` 借用（即便借用未使用）都会立即标记该子节点为 `Full`。
+
+## 关键 VIR AST 元素的处理
+
+`EvalCtx::eval_expr`、`eval_stmt`、`eval_place` 与 `bind_pattern` 显式匹配所有可执行的 VIR 节点（跳过 `Ghost`、`AssertAssume`、`AssertBy`、`Quant` 等纯 spec/proof 节点，因为 Verus 的 mode 检查保证它们不能修改 exec 状态），核心转移规则如下：
+
+- **Place 求值（`eval_place`）**：区分三类结果 `PlaceResult`——明确直接指针槽 `LocalSlot { var, slot_path, slots }`（支持强更新）、表达式产生的临时指针槽 `ComputedSlots { slots }`（如 `PlaceX::Temporary`），以及普通数据位置 `DataTargets { targets, hit_cutoff, cutoff_kind }`（经 `PlaceX::DerefMut` 解引用指针槽得到，并在 `PlaceX::Field` 上执行路径投影与递归截断）。
+- **借用创建（`ExprX::BorrowMut` / `TwoPhaseBorrowMut`）**：求值目标 place 得到 `DataTargets`，**不**立即将其记为写入（否则任何局部借用或传参重借用都会破坏精度），仅在 `hit_cutoff`（数组下标或递归截断）时立即标记 `Full`，返回 `SlotMap::single_root(targets)`。
+- **赋值（`ExprX::Assign`）**：遵循 Rust 求值顺序先求值 `rhs` 再求值 `place`。若 `place.typ` 含 `&mut`，仅允许对 `LocalSlot` 做强更新，否则拒绝函数；若为普通数据，则对 `DataTargets` 中的每个目标执行 `mark_full`（`Target::Local` 忽略，`Target::Unknown` 使全部根失效）。
+- **构造器与更新尾（`ExprX::Ctor`）**：按顺序求值各字段表达式，若存在 `CtorUpdateTail`（`..base`）则先读取 `base` 的 `SlotMap` 并剔除被显式覆盖的字段，再将各字段的 `SlotMap` 加上 `FieldStep` 前缀合并。
+- **模式匹配与声明（`StmtX::Decl` / `ExprX::Match`）**：共用 `bind_pattern`，输入 `PatSubject { slots, place_targets, typ }` 同时承载按值传递的指针槽与 `PatternX::MutRef` / `ByRef::MutRef`（match ergonomics）对应的目标位置。对 `Match` 只求值 scrutinee 一次；对带 guard 的分支，将失败 guard 的副作用并入后续分支的 `fallthrough` 状态；对 `PatternX::Or(p1, p2)` 分别绑定两侧并合并所有绑定变量的指向集合；各分支退出时清理分支局部变量。
+- **短路径逻辑与早退控制流**：`ExprX::Logical` 合并短路与非短路路径；`ExprX::NeverToAny`、`Return`、`BreakOrContinue` 将 `normal` 置为 `None` 并把状态路由到 `returned` / `breaks[label.id]` / `continues[label.id]`，保证 `If` / `Block` 只合并可达分支。
+- **未建模副作用的保守回退**：对 `NonSpecClosure` 检查其捕获的自由变量集合，仅使被捕获的活跃指针槽失效；对 `OpenInvariant`、`Atomically`、`AirStmt`、`Await` 或含不透明回调的未解析调用，保守将全部输入根标记为 `Full` 并记录 `PrecisionNote`。
+
+## 循环处理：结构化有界不动点迭代（而非通用 CFG Worklist）
+
+本分析没有先将 VIR 降级为显式基本块 CFG 再运行通用 worklist，而是直接在结构化 VIR AST 上对每个 `ExprX::Loop` 执行局部不动点迭代：
+
+- 对于 `LoopSource::BreakableBlock`（带标签的可 `break` 块，无回边），只求值一次循环体并将 `breaks.remove(&label.id)` 与 `normal` 合并。
+- 对于 `LoopSource::Loop`（`while` / `loop` / `for`），在循环头维护 `header_state`，以 `MAX_LOOP_ITERATIONS = 64` 为上界反复迭代：
+
+```rust
+// analysis.rs 中 LoopSource::Loop 的核心迭代骨架
+let entry_state = state;
+let mut header_state = entry_state.clone();
+
+for _iter in 0..MAX_LOOP_ITERATIONS {
+    // 1. 若有 while 条件 cond，从 header_state 求值得到 body_entry 与条件为假时的退出状态
+    // 2. 从 body_entry 求值 body，抽取指向本循环的 break 与 continue 状态
+    // 3. 回边状态 back_edge = join(body.normal, body.continues[label.id])
+    let mut next_header = entry_state.clone();
+    if let Some(be) = back_edge {
+        next_header.join_from(&be);
+    }
+    if next_header.semantically_eq(&header_state) {
+        // 达到不动点：合并 cond 为假退出与 break 退出，返回 loop_out
+        return Ok(loop_out);
+    }
+    header_state = next_header;
+}
+// 永不使用未收敛的循环状态推导 frame：超出上界则 fail-closed 拒绝该函数
+Err(RejectErr::new("loop fixed-point analysis did not stabilize within iteration budget", &expr.span))
+```
+
+这样设计的原因和性质：
+
+1. **为什么不需要通用 CFG**：在限定的 Rust 子集内，除了 `return`/`break`/`continue` 外不存在任意 `goto`，显式携带 `EvalOutcome { normal, returned, breaks, continues }` 就能精确表达全部控制流，同时天然保留表达式求值结果（`SlotMap`），避免在 CFG 上为临时聚合值构造 SSA。
+2. **不是展开截断（unrolling），而是有界保护的不动点计算**：只要 `next_header.semantically_eq(&header_state)` 成立（比较 `env` 相等且每个根的 `ModNode` 忽略诊断 witness 后结构相等），分析就已获得对**任意迭代次数**均可靠的完整不动点解。由于变量数、根数、直接槽路径数与截断后的 `ModNode` 高度均有限，且 `join_from` 在有限格上单调递增，正常函数通常 2–3 轮即收敛；`MAX_LOOP_ITERATIONS` 只是防止病态深层嵌套导致非预期的慢收敛，且一旦触及上界会直接拒绝函数，绝不输出未收敛结果。
+
+## 契约驱动的过程间调用与后条件生成
+
+### 调用点契约应用
+
+在 `EvalCtx::eval_call` 中，静态解析到的可执行函数调用只读取被调函数 `ensure.0` 中的显式契约（绝不偷看被调函数体，从而自然支持“先写后恢复”且显式保证值的函数，也保证每轮推导出的条款都经过源码写回与 Verus 检查）：
+
+1. [`contracts.rs`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/source/vir/src/frame_inference/contracts.rs) 中的 `extract_contract_frames` 拆分顶层合取（`LogicalOp::And` / `BoolAndNoSC`），并能剥离 Verus 为解构参数生成的 spec 模式 `Block([StmtX::Decl], expr)` 包装；随后只接受无条件等式 `BinaryOp::Eq(_)`，要求两侧对应同一 `FrameKey { param_idx, slot_path, referent_path }` 且分别为 `Final` 与 `Old`（顺序不限，支持 `*final(s) == *old(s)` 及解构绑定的 `final(a).f == a.f`），忽略蕴含、析取、量词和跨槽等式。
+2. 对调用点每个含 `&mut` 的实参槽，通过 `apply_preserved_complement` 计算被调契约所保留路径在实参类型下的**补集**：例如 `tick` 仅承诺保留 `Stats.limit`，则 `tick(Handle { pair: (&mut c.stats, false) })` 只会将 `c.stats.count` 标记为 `Full`，而保持 `c.stats.limit` 与 `c.dirty` 干净，并记录 `CallDependency`。对于未解析调用、无可用契约或无法精确表示补集的类型（如枚举、数组、递归截断点），则保守标记整个实参目标为 `Full`。
+
+### 从修改树生成后条件与写回接口
+
+函数体求值结束后，`analyze_function` 合并 `outcome.normal` 与 `outcome.returned` 得到出口状态 `final_state`，然后对每个根执行：
+
+1. 检查根的 `slot_path` 在函数自身的 `ensures` 可见性级别（`func.x.visibility.restricted_to`，对 `pub fn` 为全公开）下是否合法可访问。
+2. 调用 [`mod_tree.rs`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/source/vir/src/frame_inference/mod_tree.rs) 中的 `collect_preserved_paths` 按需遍历 `ModNode`：
+   - `Full` 节点直接跳过；
+   - `Clean` 节点直接输出当前最大子树（若类型为 `()`、非 `Sized` 切片或含 `PCell` 等内部可变性类型，则跳过或下探仅保留普通兄弟字段并记录 `OmissionNote`）；
+   - `Partial` 节点仅在当前类型在 `ensures` 可见性下透明、为单变体结构体/元组且未触发递归截断时继续下探。
+3. 使用 `is_covered_by_existing` 过滤掉已被 `ensure.0` 中相同或更粗粒度父路径覆盖的事实，剩余结果记为 `proposed_clauses`。
+4. 最后，[`frame_report.rs`](https://github.com/RiverHamster/verus-frame-sa/blob/sa-lab/source/rust_verify/src/frame_report.rs) 通过 `resolve_span` 利用 rustc `SourceMap::lookup_byte_offset` 将每个函数的 VIR `Span` 解析为文件路径、精确 UTF-8 字节区间 `[byte_start, byte_end]` 及 `from_expansion` 标志，写出确定性的 JSON 报告供独立的 driver 程序写回源码（详见 [分析流程和 frame 写回实现](driver-impl.qmd)）。

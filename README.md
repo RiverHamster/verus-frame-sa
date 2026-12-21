@@ -1,5 +1,13 @@
+> [!CAUTION]
+> Course project for [PKU software analysis](https://xiongyingfei.github.io/SA_new/2026/). Not for production use.
+
+
 > **Course Project — Verus Frame Postcondition Inference (`sa-lab` branch):**
 > This fork adds read-only VIR frame postcondition inference (`--infer-frames`) and an iterative `verus_syn` source-rewriting driver (`frame-annotate`) independently checked by stock Verus.
+>
+> **The project report is at https://riverhamster.github.io/verus-frame-sa .**
+> **The following docs are agent-written development docs.**
+>
 > See [**`frame-inference/README.md`**](frame-inference/README.md) for quick start, examples, test commands, and [**`frame-inference/report/design-and-evaluation.md`**](frame-inference/report/design-and-evaluation.md) for design and evaluation results.
 
 [![Quick Start](https://img.shields.io/badge/tutorial-quick%20start-informational)](https://verus-lang.github.io/verus/guide/getting_started.html) [![Verus docs](https://img.shields.io/badge/docs-verus-informational)](https://verus-lang.github.io/verus/guide/) [![Library Documentation](https://img.shields.io/badge/docs-vstd-informational)](https://verus-lang.github.io/verus/verusdoc/vstd/) [![project chat](https://img.shields.io/badge/zulip-join_chat-brightgreen.svg)](https://verus-lang.zulipchat.com)
